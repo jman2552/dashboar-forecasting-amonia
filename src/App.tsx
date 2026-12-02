@@ -591,15 +591,41 @@ export default function App() {
     return null;
   }, [dedupedSensor]);
 
-  const maeStats = useMemo(() => {
+  const evalStats = useMemo(() => {
     const matured = filteredPred.filter((r) => r.aktual !== null);
     if (matured.length === 0) return null;
+    const n = matured.length;
     const maeModel =
-      matured.reduce((acc, r) => acc + Math.abs(r.prediksi - (r.aktual ?? 0)), 0) / matured.length;
+      matured.reduce((acc, r) => acc + Math.abs(r.prediksi - (r.aktual ?? 0)), 0) / n;
+    const mseModel =
+      matured.reduce((acc, r) => {
+        const d = r.prediksi - (r.aktual ?? 0);
+        return acc + d * d;
+      }, 0) / n;
+    const rmseModel = Math.sqrt(mseModel);
+
     const maeNaif =
-      matured.reduce((acc, r) => acc + Math.abs(r.naif - (r.aktual ?? 0)), 0) / matured.length;
-    const imp = maeNaif > 0 ? (1 - maeModel / maeNaif) * 100 : 0;
-    return { maeModel, maeNaif, imp, n: matured.length };
+      matured.reduce((acc, r) => acc + Math.abs(r.naif - (r.aktual ?? 0)), 0) / n;
+    const mseNaif =
+      matured.reduce((acc, r) => {
+        const d = r.naif - (r.aktual ?? 0);
+        return acc + d * d;
+      }, 0) / n;
+    const rmseNaif = Math.sqrt(mseNaif);
+
+    const impMae = maeNaif > 0 ? (1 - maeModel / maeNaif) * 100 : 0;
+    const impRmse = rmseNaif > 0 ? (1 - rmseModel / rmseNaif) * 100 : 0;
+    return {
+      maeModel,
+      mseModel,
+      rmseModel,
+      maeNaif,
+      mseNaif,
+      rmseNaif,
+      impMae,
+      impRmse,
+      n,
+    };
   }, [filteredPred]);
 
   const tableRowsDesc = useMemo(() => {
@@ -847,16 +873,64 @@ export default function App() {
                     ))}
                   </div>
 
-                  {maeStats ? (
+                  {evalStats ? (
                     <div className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                      MAE Model 30m: {maeStats.maeModel.toFixed(4)} · MAE Naif 30m: {maeStats.maeNaif.toFixed(4)} · Perbaikan:{' '}
-                      {maeStats.imp >= 0 ? `+${maeStats.imp.toFixed(1)}%` : `${maeStats.imp.toFixed(1)}%`} (n={maeStats.n})
+                      n={evalStats.n} pasang matang (30m)
                     </div>
                   ) : (
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      Pembanding Prediksi 30 menit &amp; MAE akan muncul setelah <span className="font-mono">predict_loop.py</span> sinkron ke <span className="font-mono">/prediksi_live</span>.
+                      Pembanding Prediksi 30 menit &amp; metrik MAE / MSE / RMSE akan muncul setelah <span className="font-mono">predict_loop.py</span> sinkron ke <span className="font-mono">/prediksi_live</span>.
                     </div>
                   )}
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">MAE Model (30m)</div>
+                    <div className="mt-1 text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                      {evalStats ? evalStats.maeModel.toFixed(4) : '-'}
+                      {evalStats && <span className="text-xs font-normal text-slate-400 ml-1">mg/L</span>}
+                    </div>
+                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                      Naif: {evalStats ? evalStats.maeNaif.toFixed(4) : '-'}
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">MSE Model (30m)</div>
+                    <div className="mt-1 text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                      {evalStats ? evalStats.mseModel.toFixed(6) : '-'}
+                    </div>
+                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                      Naif: {evalStats ? evalStats.mseNaif.toFixed(6) : '-'}
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">RMSE Model (30m)</div>
+                    <div className="mt-1 text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                      {evalStats ? evalStats.rmseModel.toFixed(4) : '-'}
+                      {evalStats && <span className="text-xs font-normal text-slate-400 ml-1">mg/L</span>}
+                    </div>
+                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                      Naif: {evalStats ? evalStats.rmseNaif.toFixed(4) : '-'}
+                    </div>
+                  </div>
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Perbaikan vs Naif</div>
+                    <div
+                      className={`mt-1 text-xl font-mono tabular-nums font-bold ${
+                        evalStats
+                          ? evalStats.impMae >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
+                      {evalStats ? `${evalStats.impMae >= 0 ? '+' : ''}${evalStats.impMae.toFixed(1)}%` : '-'}
+                    </div>
+                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                      RMSE: {evalStats ? `${evalStats.impRmse >= 0 ? '+' : ''}${evalStats.impRmse.toFixed(1)}%` : '-'}
+                    </div>
+                  </div>
                 </div>
 
                 <TelemetryChart

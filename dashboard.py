@@ -12,6 +12,8 @@ import json
 import os
 import shutil
 import sqlite3
+import urllib.error
+import urllib.request
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
@@ -97,18 +99,38 @@ def _ke_waktu_lokal(s: pd.Series) -> pd.Series:
     return t
 
 
+def _ambil_fb_secrets_cfg() -> Dict[str, Any]:
+    try:
+        if "firebase" in st.secrets:
+            return dict(st.secrets["firebase"])
+    except Exception:
+        pass
+    return {}
+
+
+def _ambil_rtdb_json(db_url: str, path: str) -> Any:
+    if _ada_secrets_firebase():
+        _inisialisasi_firebase_cloud()
+        from firebase_admin import db
+
+        return db.reference(path).get()
+    url = f"{db_url.rstrip('/')}/{path.lstrip('/')}.json"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        teks = resp.read().decode("utf-8")
+        return json.loads(teks) if teks else None
+
+
 @st.cache_data(ttl=50, show_spinner=False)
 def muat_data_cloud() -> Dict[str, Any]:
-    """Ambil data aktual dari /sensor dan hasil prakiraan dari /prediksi_live di Firebase RTDB."""
-    _inisialisasi_firebase_cloud()
-    from firebase_admin import db
-
-    fb_sec = st.secrets["firebase"]
+    """Ambil data aktual dari Firebase RTDB (/device/history) dan prakiraan (/prediksi_live)."""
+    fb_sec = _ambil_fb_secrets_cfg()
+    db_url = fb_sec.get("database_url", config.FIREBASE_URL)
     sensor_path = fb_sec.get("sensor_path", config.FIREBASE_PATH)
     pred_path = fb_sec.get("prediksi_path", config.FIREBASE_PREDIKSI_PATH)
     fields = dict(fb_sec.get("fields", config.FIREBASE_FIELD))
 
-    raw_sensor = db.reference(sensor_path).get() or {}
+    raw_sensor = _ambil_rtdb_json(db_url, sensor_path) or {}
     if isinstance(raw_sensor, dict):
         baris_sensor = []
         baris_tabel = []
@@ -122,6 +144,19 @@ def muat_data_cloud() -> Dict[str, Any]:
     else:
         baris_sensor = [r for r in raw_sensor if isinstance(r, dict)]
         baris_tabel = [dict(r, id_data=str(idx)) for idx, r in enumerate(baris_sensor)]
+
+    # Sertakan device/current bila tersedia agar pembacaan terbaru selalu masuk
+    try:
+        cur_node = _ambil_rtdb_json(db_url, "device/current")
+        if isinstance(cur_node, dict) and cur_node.get("waktu"):
+            waktu_sudah = {str(r.get("waktu")) for r in baris_sensor}
+            if str(cur_node.get("waktu")) not in waktu_sudah:
+                baris_sensor.append(cur_node)
+                row_c = dict(cur_node)
+                row_c["id_data"] = "current"
+                baris_tabel.append(row_c)
+    except Exception:
+        pass
 
     df_riwayat_sensor = pd.DataFrame(baris_tabel)
     if not df_riwayat_sensor.empty:
@@ -168,7 +203,7 @@ def muat_data_cloud() -> Dict[str, Any]:
     else:
         df_aktual = pd.DataFrame(columns=["waktu", "nh3_mgl", "suhu", "ph", "catatan"])
 
-    pred_node = db.reference(pred_path).get() or {}
+    pred_node = _ambil_rtdb_json(db_url, pred_path) or {}
     df_prak = pd.DataFrame(pred_node.get("riwayat_prakiraan") or [])
     if not df_prak.empty:
         for col in ("waktu_dibuat", "waktu_data_terakhir", "waktu_target"):
@@ -317,17 +352,55 @@ def filter_rentang(df: pd.DataFrame, col_waktu: str, rentang: str) -> pd.DataFra
     return df_valid[df_valid[col_waktu] >= batas]
 
 
-def hitung_mae_perbandingan(df_slice: pd.DataFrame) -> Tuple[Optional[float], Optional[float], Optional[float], int]:
-    """Hitung MAE model, MAE Naif, dan % perbaikan untuk pasangan matang."""
+def hitung_metrik_perbandingan(df_slice: pd.DataFrame) -> Dict[str, Any]:
+    """Hitung MAE, MSE, RMSE (model & Naif) serta % perbaikan untuk pasangan matang."""
+    kosong: Dict[str, Any] = dict(
+        mae_model=None,
+        mse_model=None,
+        rmse_model=None,
+        mae_naif=None,
+        mse_naif=None,
+        rmse_naif=None,
+        perbaikan_mae=None,
+        perbaikan_rmse=None,
+        n=0,
+    )
     if df_slice.empty:
-        return None, None, None, 0
+        return kosong
     valid = df_slice.dropna(subset=["aktual", "prediksi", "naif"])
     if valid.empty:
-        return None, None, None, 0
-    mae_m = float(np.abs(valid["prediksi"] - valid["aktual"]).mean())
-    mae_n = float(np.abs(valid["naif"] - valid["aktual"]).mean())
-    perbaikan = ((1.0 - mae_m / mae_n) * 100.0) if mae_n > 0 else 0.0
-    return mae_m, mae_n, perbaikan, len(valid)
+        return kosong
+
+    err_m = (valid["prediksi"] - valid["aktual"]).astype(float)
+    err_n = (valid["naif"] - valid["aktual"]).astype(float)
+
+    mae_m = float(np.abs(err_m).mean())
+    mse_m = float(np.mean(err_m ** 2))
+    rmse_m = float(np.sqrt(mse_m))
+
+    mae_n = float(np.abs(err_n).mean())
+    mse_n = float(np.mean(err_n ** 2))
+    rmse_n = float(np.sqrt(mse_n))
+
+    perbaikan_mae = ((1.0 - mae_m / mae_n) * 100.0) if mae_n > 0 else 0.0
+    perbaikan_rmse = ((1.0 - rmse_m / rmse_n) * 100.0) if rmse_n > 0 else 0.0
+    return dict(
+        mae_model=mae_m,
+        mse_model=mse_m,
+        rmse_model=rmse_m,
+        mae_naif=mae_n,
+        mse_naif=mse_n,
+        rmse_naif=rmse_n,
+        perbaikan_mae=perbaikan_mae,
+        perbaikan_rmse=perbaikan_rmse,
+        n=len(valid),
+    )
+
+
+def hitung_mae_perbandingan(df_slice: pd.DataFrame) -> Tuple[Optional[float], Optional[float], Optional[float], int]:
+    """Hitung MAE model, MAE Naif, dan % perbaikan untuk pasangan matang."""
+    m = hitung_metrik_perbandingan(df_slice)
+    return m["mae_model"], m["mae_naif"], m["perbaikan_mae"], int(m["n"])
 
 
 def buat_grafik_utama(
@@ -451,15 +524,13 @@ def main() -> None:
     st.title("Pemantau & Prakiraan Amonia (NH3) Kolam Nila")
 
     lokal_ada = os.path.exists(config.DB_PATH) or os.path.exists(config.ARTIFACT_DIR)
-    cloud_ada = _ada_secrets_firebase()
+    cloud_ada = _ada_secrets_firebase() or bool(config.FIREBASE_URL)
 
-    if not lokal_ada and cloud_ada:
+    if not lokal_ada:
         mode_sumber = "cloud"
-    elif lokal_ada and cloud_ada:
+    elif cloud_ada:
         pilihan = st.sidebar.radio("Sumber Data Dashboard", ["Lokal (SQLite & artifacts)", "Online (Firebase RTDB)"])
         mode_sumber = "cloud" if pilihan.startswith("Online") else "lokal"
-    elif cloud_ada:
-        mode_sumber = "cloud"
     else:
         mode_sumber = "lokal"
 
@@ -581,15 +652,39 @@ def main() -> None:
     st.plotly_chart(fig_utama, use_container_width=True)
 
     prak_rentang = filter_rentang(df_prak_30, "waktu_target", rentang)
-    mae_m_r, mae_n_r, perbaikan_r, n_r = hitung_mae_perbandingan(prak_rentang)
-    m1, m2, m3 = st.columns(3)
-    m1.metric(f"MAE Model 30 Menit ({rentang})", f"{mae_m_r:.4f} mg/L" if mae_m_r is not None else "-", delta=f"{n_r} pasang", delta_color="off")
-    m2.metric(f"MAE Naif 30 Menit ({rentang})", f"{mae_n_r:.4f} mg/L" if mae_n_r is not None else "-")
+    met_r = hitung_metrik_perbandingan(prak_rentang)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        f"MAE Model ({rentang})",
+        f"{met_r['mae_model']:.4f} mg/L" if met_r["mae_model"] is not None else "-",
+        delta=f"Naif: {met_r['mae_naif']:.4f} | n={met_r['n']}" if met_r["mae_naif"] is not None else f"n={met_r['n']}",
+        delta_color="off",
+    )
+    m2.metric(
+        f"MSE Model ({rentang})",
+        f"{met_r['mse_model']:.6f}" if met_r["mse_model"] is not None else "-",
+        delta=f"Naif: {met_r['mse_naif']:.6f}" if met_r["mse_naif"] is not None else None,
+        delta_color="off",
+    )
     m3.metric(
-        "Perbaikan Model vs Naif",
-        f"{perbaikan_r:+.1f}%" if perbaikan_r is not None else "-",
-        delta="Lebih baik" if (perbaikan_r is not None and perbaikan_r > 0) else ("Lebih buruk" if perbaikan_r is not None else None),
-        delta_color="normal" if (perbaikan_r is not None and perbaikan_r > 0) else "inverse",
+        f"RMSE Model ({rentang})",
+        f"{met_r['rmse_model']:.4f} mg/L" if met_r["rmse_model"] is not None else "-",
+        delta=f"Naif: {met_r['rmse_naif']:.4f}" if met_r["rmse_naif"] is not None else None,
+        delta_color="off",
+    )
+    m4.metric(
+        "Perbaikan vs Naif",
+        f"{met_r['perbaikan_mae']:+.1f}% MAE" if met_r["perbaikan_mae"] is not None else "-",
+        delta=(
+            f"{met_r['perbaikan_rmse']:+.1f}% RMSE"
+            if met_r["perbaikan_rmse"] is not None
+            else None
+        ),
+        delta_color=(
+            "normal"
+            if (met_r["perbaikan_mae"] is not None and met_r["perbaikan_mae"] > 0)
+            else ("inverse" if met_r["perbaikan_mae"] is not None else "off")
+        ),
     )
 
     # =================== TABEL DATA RIWAYAT SENSOR ===================
@@ -607,16 +702,67 @@ def main() -> None:
         st.info("Belum ada data riwayat sensor.")
 
     # =================== 4. PANEL PERFORMA LIVE ===================
-    st.subheader("Performa Live (Evaluasi Jujur 30 Menit)")
-    mae6_m, mae6_n, imp6, n6 = hitung_mae_perbandingan(filter_rentang(df_prak_30, "waktu_target", "6 jam"))
-    mae24_m, mae24_n, imp24, n24 = hitung_mae_perbandingan(filter_rentang(df_prak_30, "waktu_target", "24 jam"))
+    st.subheader("Performa Live (Evaluasi Jujur 30 Menit: MAE, MSE, RMSE)")
+    met6 = hitung_metrik_perbandingan(filter_rentang(df_prak_30, "waktu_target", "6 jam"))
+    met24 = hitung_metrik_perbandingan(filter_rentang(df_prak_30, "waktu_target", "24 jam"))
+    met_all = hitung_metrik_perbandingan(df_prak_30)
 
-    p1, p2, p3, p4 = st.columns(4)
-    p1.metric("MAE Model 6 Jam (30m)", f"{mae6_m:.4f}" if mae6_m is not None else "-", delta=f"n={n6}", delta_color="off")
-    p2.metric("MAE Naif 6 Jam (30m)", f"{mae6_n:.4f}" if mae6_n is not None else "-")
-    p3.metric("MAE Model 24 Jam (30m)", f"{mae24_m:.4f}" if mae24_m is not None else "-", delta=f"n={n24}", delta_color="off")
-    p4.metric("MAE Naif 24 Jam (30m)", f"{mae24_n:.4f}" if mae24_n is not None else "-")
+    p1, p2, p3, p4, p5, p6 = st.columns(6)
+    p1.metric(
+        "MAE 6 Jam",
+        f"{met6['mae_model']:.4f}" if met6["mae_model"] is not None else "-",
+        delta=f"Naif: {met6['mae_naif']:.4f}" if met6["mae_naif"] is not None else f"n={met6['n']}",
+        delta_color="off",
+    )
+    p2.metric(
+        "MSE 6 Jam",
+        f"{met6['mse_model']:.6f}" if met6["mse_model"] is not None else "-",
+        delta=f"Naif: {met6['mse_naif']:.6f}" if met6["mse_naif"] is not None else None,
+        delta_color="off",
+    )
+    p3.metric(
+        "RMSE 6 Jam",
+        f"{met6['rmse_model']:.4f}" if met6["rmse_model"] is not None else "-",
+        delta=f"Naif: {met6['rmse_naif']:.4f}" if met6["rmse_naif"] is not None else None,
+        delta_color="off",
+    )
+    p4.metric(
+        "MAE 24 Jam",
+        f"{met24['mae_model']:.4f}" if met24["mae_model"] is not None else "-",
+        delta=f"Naif: {met24['mae_naif']:.4f}" if met24["mae_naif"] is not None else f"n={met24['n']}",
+        delta_color="off",
+    )
+    p5.metric(
+        "MSE 24 Jam",
+        f"{met24['mse_model']:.6f}" if met24["mse_model"] is not None else "-",
+        delta=f"Naif: {met24['mse_naif']:.6f}" if met24["mse_naif"] is not None else None,
+        delta_color="off",
+    )
+    p6.metric(
+        "RMSE 24 Jam",
+        f"{met24['rmse_model']:.4f}" if met24["rmse_model"] is not None else "-",
+        delta=f"Naif: {met24['rmse_naif']:.4f}" if met24["rmse_naif"] is not None else None,
+        delta_color="off",
+    )
 
+    ringkasan_metrik = []
+    for label_jendela, m_item in [("6 Jam Terakhir", met6), ("24 Jam Terakhir", met24), ("Seluruh Riwayat", met_all)]:
+        ringkasan_metrik.append(
+            {
+                "Jendela Waktu": label_jendela,
+                "Pasangan (n)": m_item["n"],
+                "MAE Model (mg/L)": f"{m_item['mae_model']:.4f}" if m_item["mae_model"] is not None else "-",
+                "MAE Naif (mg/L)": f"{m_item['mae_naif']:.4f}" if m_item["mae_naif"] is not None else "-",
+                "MSE Model": f"{m_item['mse_model']:.6f}" if m_item["mse_model"] is not None else "-",
+                "MSE Naif": f"{m_item['mse_naif']:.6f}" if m_item["mse_naif"] is not None else "-",
+                "RMSE Model (mg/L)": f"{m_item['rmse_model']:.4f}" if m_item["rmse_model"] is not None else "-",
+                "RMSE Naif (mg/L)": f"{m_item['rmse_naif']:.4f}" if m_item["rmse_naif"] is not None else "-",
+            }
+        )
+    st.dataframe(pd.DataFrame(ringkasan_metrik), use_container_width=True, hide_index=True)
+
+    mae6_m, mae6_n = met6["mae_model"], met6["mae_naif"]
+    mae24_m, mae24_n = met24["mae_model"], met24["mae_naif"]
     if mae6_m is not None and mae6_n is not None and mae6_m > mae6_n:
         st.warning(
             f"Perhatian: Pada 6 jam terakhir (horizon 30 menit), MAE Model ({mae6_m:.4f} mg/L) "

@@ -760,7 +760,7 @@ export default function App() {
               Pemantauan Amonia &amp; Pembanding Prediksi Berkelanjutan
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Setelah model selesai dilatih (<span className="font-mono">latih_terus.py --terus</span>) dan loop prediksi berjalan (<span className="font-mono">predict_loop.py</span>), prediksi berjalan terus-menerus setiap 5 menit dan garis pembanding Aktual vs Prediksi muncul otomatis.
+              Setelah model selesai dilatih (<span className="font-mono">latih_terus.py --terus</span>) dan loop prediksi berjalan (<span className="font-mono">predict_loop.py</span>), prakiraan <strong>30 menit ke depan</strong> diperbarui otomatis tiap siklus data sensor baru dan garis pembanding Aktual vs Prediksi 30 Menit muncul otomatis.
             </p>
           </div>
           <div className="flex items-center gap-3">

@@ -342,10 +342,10 @@ def tentukan_status_sistem(data: Dict[str, Any], umur_data_menit: Optional[float
     if st_prak == "belum_ada_model":
         return "Loop hidup (belum ada model)", "Menunggu training pertama selesai."
     if st_prak == "menunggu_data":
-        return "Loop hidup (menunggu data)", st_loop.get("pesan") or "Data valid belum cukup 48 titik."
+        return "Loop hidup (menunggu data)", st_loop.get("pesan") or "Data valid belum mencukupi jendela input."
     if st_prak == "data_basi" or (umur_data_menit is not None and umur_data_menit > config.MAKS_UMUR_DATA_MENIT):
         return "Data basi", f"Umur data sensor terakhir {umur_data_menit:.1f} menit."
-    return "Loop hidup", "Berjalan normal setiap 5 menit."
+    return "Loop hidup", "Berjalan normal (memperbarui prakiraan 30 menit tiap data baru masuk)."
 
 
 def filter_rentang(df: pd.DataFrame, col_waktu: str, rentang: str) -> pd.DataFrame:
@@ -614,10 +614,16 @@ def main() -> None:
 
     # =================== 2. PANEL PERINGATAN DINI ===================
     st.subheader("Peringatan Dini (Prakiraan 30 Menit)")
-    if not df_terbaru.empty:
-        puncak = float(df_terbaru["prediksi"].max())
-        idx_puncak = df_terbaru["prediksi"].idxmax()
-        waktu_puncak = df_terbaru.loc[idx_puncak, "waktu_target"]
+    df_terbaru_30 = (
+        df_terbaru[df_terbaru["menit_ke_depan"] == 30]
+        if (not df_terbaru.empty and "menit_ke_depan" in df_terbaru.columns)
+        else df_terbaru.tail(1)
+    )
+    if df_terbaru_30.empty and not df_terbaru.empty:
+        df_terbaru_30 = df_terbaru.sort_values("menit_ke_depan").tail(1)
+    if not df_terbaru_30.empty:
+        puncak = float(df_terbaru_30["prediksi"].iloc[-1])
+        waktu_puncak = df_terbaru_30["waktu_target"].iloc[-1]
         w_puncak_str = f"{pd.Timestamp(waktu_puncak):%H:%M}" if pd.notna(waktu_puncak) else "-"
         if puncak >= config.BATAS_BAHAYA:
             st.error(
@@ -652,7 +658,7 @@ def main() -> None:
 
     if df_prak_30.empty:
         st.caption(
-            "Garis **Prediksi 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` mulai menghasilkan prakiraan setiap 5 menit."
+            "Garis **Prediksi 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` berjalan memperbarui prakiraan **30 menit ke depan** secara berkala."
         )
 
     fig_utama = buat_grafik_utama(df_aktual, df_prak_30, df_terbaru, rentang)

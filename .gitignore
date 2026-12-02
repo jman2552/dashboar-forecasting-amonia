@@ -18,6 +18,9 @@ artifacts/
 backups/
 sim/
 data_amonia.csv
+data_valid_semua.csv
+prediksi_30menit.csv*
 *firebase-adminsdk*.json
 *service-account*.json
 kunci_firebase*.json
+firebase-key*.json

@@ -47,6 +47,7 @@ def buat_env_sim(root_dir: str, sim_dir: str) -> dict:
     env["CSV_PATH"] = os.path.join(sim_dir, "data_amonia.csv")
     env["ARTIFACT_DIR"] = os.path.join(sim_dir, "artifacts")
     env["DB_PATH"] = os.path.join(sim_dir, "riwayat.db")
+    env["PREDIKSI_CSV_PATH"] = os.path.join(sim_dir, "prediksi_30menit.csv")
     env["BACKUP_DIR"] = os.path.join(sim_dir, "backups")
     env["SUMBER"] = "csv"
     env["SYNC_PREDIKSI_KE_FIREBASE"] = "0"
@@ -95,7 +96,7 @@ def siapkan_simulasi(
             p = os.path.join(sim_dir, sub)
             if os.path.exists(p):
                 shutil.rmtree(p, ignore_errors=True)
-        for fn in ("riwayat.db", "riwayat.db-wal", "riwayat.db-shm", "data_amonia.csv"):
+        for fn in ("riwayat.db", "riwayat.db-wal", "riwayat.db-shm", "data_amonia.csv", "prediksi_30menit.csv"):
             p = os.path.join(sim_dir, fn)
             if os.path.exists(p):
                 os.remove(p)

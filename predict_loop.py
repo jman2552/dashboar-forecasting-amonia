@@ -416,6 +416,55 @@ def sinkron_ke_firebase(conn: sqlite3.Connection) -> None:
         log_prediksi(f"PERINGATAN: gagal sinkronisasi ringkasan prediksi ke Firebase: {type(e).__name__}: {e}")
 
 
+def ekspor_prediksi_csv(conn: sqlite3.Connection, csv_path: str = config.PREDIKSI_CSV_PATH) -> int:
+    """Simpan riwayat prakiraan 30 menit beserta aktual & galat terbaru ke berkas CSV lokal."""
+    if not csv_path or not str(csv_path).strip():
+        return 0
+    try:
+        rows = conn.execute(
+            """
+            SELECT waktu_dibuat, waktu_data_terakhir, waktu_target, menit_ke_depan,
+                   prediksi, prediksi_mentah, naif, aktual, galat_model, galat_naif,
+                   versi_model, mode, status
+            FROM prakiraan
+            WHERE menit_ke_depan = 30
+            ORDER BY waktu_target ASC
+            """
+        ).fetchall()
+        df_csv = pd.DataFrame([dict(r) for r in rows])
+        if df_csv.empty:
+            df_csv = pd.DataFrame(
+                columns=[
+                    "waktu_dibuat",
+                    "waktu_data_terakhir",
+                    "waktu_target",
+                    "menit_ke_depan",
+                    "prediksi",
+                    "prediksi_mentah",
+                    "naif",
+                    "aktual",
+                    "galat_model",
+                    "galat_naif",
+                    "versi_model",
+                    "mode",
+                    "status",
+                ]
+            )
+        parent = os.path.dirname(csv_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = csv_path + ".tmp"
+        df_csv.to_csv(tmp_path, index=False)
+        os.replace(tmp_path, csv_path)
+        return len(df_csv)
+    except OSError as e:
+        log_prediksi(f"PERINGATAN: gagal menulis CSV lokal '{csv_path}' (mungkin sedang dibuka Excel): {e}")
+        return 0
+    except Exception as e:
+        log_prediksi(f"PERINGATAN: gagal ekspor CSV lokal '{csv_path}': {type(e).__name__}: {e}")
+        return 0
+
+
 def jalankan_satu_siklus(db_path: str = DB_PATH) -> dict:
     """Jalankan satu siklus lengkap prediksi dan pembaruan SQLite."""
     conn = buka_db(db_path)
@@ -447,6 +496,7 @@ def jalankan_satu_siklus(db_path: str = DB_PATH) -> dict:
             sukses=True,
         )
         conn.commit()
+        ekspor_prediksi_csv(conn, config.PREDIKSI_CSV_PATH)
         sinkron_ke_firebase(conn)
 
         ringkas_mae = ""

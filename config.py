@@ -47,6 +47,7 @@ def _default_csv_path() -> str:
 
 CSV_PATH = os.environ.get("CSV_PATH", _default_csv_path())
 DB_PATH = os.environ.get("DB_PATH", "riwayat.db")
+PREDIKSI_CSV_PATH = os.environ.get("PREDIKSI_CSV_PATH", "prediksi_30menit.csv")
 BACKUP_DIR = os.environ.get("BACKUP_DIR", "backups")
 
 # --- Model & Sumber Data ---

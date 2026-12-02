@@ -1,0 +1,23 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Python & Sistem Pemantau Amonia
+__pycache__/
+*.pyc
+*.pyo
+.streamlit/secrets.toml
+!.streamlit/secrets.toml.example
+riwayat.db*
+artifacts/
+backups/
+sim/
+data_amonia.csv
+*firebase-adminsdk*.json
+*service-account*.json
+kunci_firebase*.json

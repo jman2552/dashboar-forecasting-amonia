@@ -1,0 +1,6 @@
+{
+  "name": "Pemantau Amonia Kolam Nila",
+  "description": "Sistem pemantau dan prakiraan amonia (NH3) kolam ikan nila berbasis IoT, FEDformer, SQLite, dan Streamlit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

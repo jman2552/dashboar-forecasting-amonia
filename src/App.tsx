@@ -1,0 +1,1070 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Download, Moon, RefreshCw, Sun, Upload } from 'lucide-react';
+
+import configPy from '../config.py?raw';
+import dashboardPy from '../dashboard.py?raw';
+import envExample from '../.env.example?raw';
+import jalankanBat from '../jalankan_semua.bat?raw';
+import latihTerusPy from '../latih_terus.py?raw';
+import predictLoopPy from '../predict_loop.py?raw';
+import readmeMd from '../README.md?raw';
+import requirementsTxt from '../requirements.txt?raw';
+import secretsExample from '../.streamlit/secrets.toml.example?raw';
+import simulasiPy from '../simulasi.py?raw';
+import streamlitConfigToml from '../.streamlit/config.toml?raw';
+
+const FIREBASE_BASE = 'https://amonia-projet-ta-default-rtdb.asia-southeast1.firebasedatabase.app';
+const BATAS_WASPADA = 0.8;
+const BATAS_BAHAYA = 2.0;
+
+type TabKey = 'pantau' | 'berkas' | 'panduan';
+type RangeKey = '6h' | '24h' | 'all';
+
+interface SensorRow {
+  idData: string;
+  ts: number;
+  waktuAsli: string;
+  waktuLabel: string;
+  nh3: number | null;
+  nh3Ppm: number | null;
+  suhu: number | null;
+  ph: number | null;
+  status: string;
+  phSensor: boolean | null;
+  suhuSensor: boolean | null;
+  tan: number | null;
+}
+
+interface PredRow {
+  targetTs: number;
+  waktuTarget: string;
+  menitKeDepan: number;
+  prediksi: number;
+  naif: number;
+  aktual: number | null;
+}
+
+interface ProjectFile {
+  name: string;
+  role: string;
+  content: string;
+}
+
+const PROJECT_FILES: ProjectFile[] = [
+  { name: 'dashboard.py', role: 'Dasbor Streamlit lokal & Streamlit Cloud', content: dashboardPy },
+  { name: 'predict_loop.py', role: 'Loop inferensi 5 menitan ke SQLite & sync Firebase', content: predictLoopPy },
+  { name: 'latih_terus.py', role: 'Training FEDformer berkelanjutan (PENGATURAN terhubung ke config)', content: latihTerusPy },
+  { name: 'config.py', role: 'Konfigurasi terpusat ambang NH3, path, dan Firebase', content: configPy },
+  { name: 'simulasi.py', role: 'Simulasi dipercepat di folder sim/', content: simulasiPy },
+  { name: 'jalankan_semua.bat', role: 'Peluncur 3 proses di Conda fedformer Windows', content: jalankanBat },
+  { name: 'requirements.txt', role: 'Daftar dependensi Python', content: requirementsTxt },
+  { name: '.env.example', role: 'Template variabel lingkungan lokal', content: envExample },
+  { name: '.streamlit/config.toml', role: 'Tema dark mode bawaan Streamlit', content: streamlitConfigToml },
+  { name: '.streamlit/secrets.toml.example', role: 'Template Secrets untuk Streamlit Community Cloud', content: secretsExample },
+  { name: 'README.md', role: 'Panduan instalasi, Task Scheduler, dan publish GitHub/Streamlit', content: readmeMd },
+];
+
+function parseTimeMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.abs(raw) > 1e11 ? raw : raw * 1000;
+  }
+  const s = String(raw).trim();
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    return Math.abs(n) > 1e11 ? n : n * 1000;
+  }
+  const iso = s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s;
+  const d = Date.parse(iso);
+  return Number.isFinite(d) ? d : null;
+}
+
+function toNum(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toBool(v: unknown): boolean | null {
+  if (typeof v === 'boolean') return v;
+  if (v === 'true' || v === 'True' || v === 1) return true;
+  if (v === 'false' || v === 'False' || v === 0) return false;
+  return null;
+}
+
+function formatWib(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatAxis(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getDate())}-${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function parseCsvText(text: string): SensorRow[] {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) return [];
+  const header = lines[0].split(',').map((h) => h.trim().replace(/^"|"$/g, ''));
+  const idxWaktu = header.indexOf('waktu');
+  const idxNh3 = header.indexOf('nh3_mgl');
+  const idxNh3Ppm = header.indexOf('nh3_ppm');
+  const idxSuhu = header.indexOf('suhu') >= 0 ? header.indexOf('suhu') : header.indexOf('suhu_c');
+  const idxPh = header.indexOf('ph');
+  const idxStatus = header.indexOf('status') >= 0 ? header.indexOf('status') : header.indexOf('catatan');
+  const idxPhS = header.indexOf('ph_sensor');
+  const idxSuhuS = header.indexOf('suhu_sensor');
+  const idxTan = header.indexOf('tan');
+
+  if (idxWaktu === -1 || idxNh3 === -1) {
+    throw new Error('CSV wajib memiliki kolom "waktu" dan "nh3_mgl".');
+  }
+
+  const out: SensorRow[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+    const ts = parseTimeMs(cols[idxWaktu]);
+    if (ts === null) continue;
+    const rounded = Math.round(ts / 300000) * 300000;
+    out.push({
+      idData: `csv-${i}`,
+      ts: rounded,
+      waktuAsli: cols[idxWaktu] || formatWib(ts),
+      waktuLabel: formatAxis(rounded),
+      nh3: toNum(cols[idxNh3]),
+      nh3Ppm: idxNh3Ppm >= 0 ? toNum(cols[idxNh3Ppm]) : null,
+      suhu: idxSuhu >= 0 ? toNum(cols[idxSuhu]) : null,
+      ph: idxPh >= 0 ? toNum(cols[idxPh]) : null,
+      status: idxStatus >= 0 ? cols[idxStatus] || '' : '',
+      phSensor: idxPhS >= 0 ? toBool(cols[idxPhS]) : null,
+      suhuSensor: idxSuhuS >= 0 ? toBool(cols[idxSuhuS]) : null,
+      tan: idxTan >= 0 ? toNum(cols[idxTan]) : null,
+    });
+  }
+  out.sort((a, b) => a.ts - b.ts);
+  return out;
+}
+
+function zonaText(nh3: number | null): { label: string; colorClass: string } {
+  if (nh3 === null) return { label: 'Tidak ada data', colorClass: 'text-slate-500 dark:text-slate-400' };
+  if (nh3 >= BATAS_BAHAYA) return { label: 'Bahaya (>= 2.0 mg/L)', colorClass: 'text-rose-600 dark:text-rose-400' };
+  if (nh3 >= BATAS_WASPADA) return { label: 'Waspada (>= 0.8 mg/L)', colorClass: 'text-amber-600 dark:text-amber-400' };
+  return { label: 'Aman (< 0.8 mg/L)', colorClass: 'text-emerald-600 dark:text-emerald-400' };
+}
+
+interface TelemetryChartProps {
+  title: string;
+  unit: string;
+  actualSeries: { ts: number; val: number | null }[];
+  predSeries?: { ts: number; val: number }[];
+  naifSeries?: { ts: number; val: number }[];
+  futureSeries?: { ts: number; val: number }[];
+  thresholds?: { value: number; label: string; color: string }[];
+  accentColor: string;
+  isDark: boolean;
+}
+
+function TelemetryChart({
+  title,
+  unit,
+  actualSeries,
+  predSeries = [],
+  naifSeries = [],
+  futureSeries = [],
+  thresholds = [],
+  accentColor,
+  isDark,
+}: TelemetryChartProps) {
+  const [hoverTs, setHoverTs] = useState<number | null>(null);
+  const w = 960;
+  const h = 300;
+  const padL = 54;
+  const padR = 20;
+  const padT = 20;
+  const padB = 34;
+
+  const validActual = actualSeries.filter((p) => p.val !== null) as { ts: number; val: number }[];
+  const allPoints = [
+    ...validActual.map((p) => p.ts),
+    ...predSeries.map((p) => p.ts),
+    ...futureSeries.map((p) => p.ts),
+  ];
+  const allVals = [
+    ...validActual.map((p) => p.val),
+    ...predSeries.map((p) => p.val),
+    ...naifSeries.map((p) => p.val),
+    ...futureSeries.map((p) => p.val),
+    ...thresholds.map((t) => t.value),
+  ];
+
+  if (validActual.length === 0) {
+    return (
+      <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-5">
+        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 mb-2">{title}</div>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Belum ada data valid untuk ditampilkan.</p>
+      </div>
+    );
+  }
+
+  const minTs = Math.min(...allPoints);
+  const maxTs = Math.max(...allPoints, minTs + 60000);
+  const rawMinV = Math.min(...allVals);
+  const rawMaxV = Math.max(...allVals);
+  const spanV = Math.max(0.05, rawMaxV - rawMinV);
+  const minV = Math.max(0, rawMinV - spanV * 0.1);
+  const maxV = rawMaxV + spanV * 0.12;
+
+  const toX = (ts: number) => padL + ((ts - minTs) / (maxTs - minTs)) * (w - padL - padR);
+  const toY = (v: number) => padT + (1 - (v - minV) / (maxV - minV)) * (h - padT - padB);
+
+  const buildPath = (pts: { ts: number; val: number }[]) =>
+    pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${toX(p.ts).toFixed(1)} ${toY(p.val).toFixed(1)}`)
+      .join(' ');
+
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((r) => minV + r * (maxV - minV));
+  const gridStroke = isDark ? '#1e293b' : '#e2e8f0';
+
+  const findNearest = (pts: { ts: number; val: number }[], target: number) => {
+    if (pts.length === 0) return null;
+    let best = pts[0];
+    let dist = Math.abs(pts[0].ts - target);
+    for (let i = 1; i < pts.length; i++) {
+      const d = Math.abs(pts[i].ts - target);
+      if (d < dist) {
+        dist = d;
+        best = pts[i];
+      }
+    }
+    return dist <= 600000 ? best : null;
+  };
+
+  const hoverActual = hoverTs !== null ? findNearest(validActual, hoverTs) : null;
+  const hoverPred = hoverTs !== null ? findNearest(predSeries, hoverTs) : null;
+  const hoverNaif = hoverTs !== null ? findNearest(naifSeries, hoverTs) : null;
+
+  return (
+    <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h3>
+        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 inline-block" style={{ backgroundColor: accentColor }} />
+            Aktual ({unit})
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 bg-teal-400 inline-block" />
+            Prediksi Model
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 border-t border-dashed border-slate-400 inline-block" />
+            Naif
+          </span>
+          {futureSeries.length > 0 && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3 h-0.5 border-t-2 border-dashed border-emerald-400 inline-block" />
+              Prakiraan ke depan
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="relative">
+        <svg
+          viewBox={`0 0 ${w} ${h}`}
+          className="w-full h-72 cursor-crosshair select-none"
+          onMouseLeave={() => setHoverTs(null)}
+          onMouseMove={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = ((e.clientX - rect.left) / rect.width) * w;
+            const targetTs = minTs + ((relX - padL) / (w - padL - padR)) * (maxTs - minTs);
+            setHoverTs(targetTs);
+          }}
+        >
+          {yTicks.map((tv, idx) => (
+            <g key={idx}>
+              <line
+                x1={padL}
+                x2={w - padR}
+                y1={toY(tv)}
+                y2={toY(tv)}
+                stroke={gridStroke}
+                strokeWidth="1"
+              />
+              <text
+                x={padL - 8}
+                y={toY(tv) + 4}
+                textAnchor="end"
+                className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]"
+              >
+                {tv.toFixed(2)}
+              </text>
+            </g>
+          ))}
+
+          {thresholds.map((t) => (
+            <g key={t.label}>
+              <line
+                x1={padL}
+                x2={w - padR}
+                y1={toY(t.value)}
+                y2={toY(t.value)}
+                stroke={t.color}
+                strokeDasharray="4 4"
+                strokeWidth="1.2"
+              />
+              <text
+                x={w - padR - 4}
+                y={toY(t.value) - 4}
+                textAnchor="end"
+                fill={t.color}
+                className="font-mono text-[10px]"
+              >
+                {t.label}
+              </text>
+            </g>
+          ))}
+
+          {naifSeries.length > 1 && (
+            <path
+              d={buildPath(naifSeries)}
+              fill="none"
+              stroke="#94a3b8"
+              strokeWidth="1.6"
+              strokeDasharray="3 3"
+            />
+          )}
+          {predSeries.length > 1 && (
+            <path d={buildPath(predSeries)} fill="none" stroke="#2dd4bf" strokeWidth="2.1" />
+          )}
+          <path d={buildPath(validActual)} fill="none" stroke={accentColor} strokeWidth="2.2" />
+          {futureSeries.length > 1 && (
+            <path
+              d={buildPath(futureSeries)}
+              fill="none"
+              stroke="#34d399"
+              strokeWidth="2.4"
+              strokeDasharray="5 4"
+            />
+          )}
+
+          {hoverTs !== null && (hoverActual || hoverPred) && (
+            <g>
+              <line
+                x1={toX((hoverActual || hoverPred)!.ts)}
+                x2={toX((hoverActual || hoverPred)!.ts)}
+                y1={padT}
+                y2={h - padB}
+                stroke="#64748b"
+                strokeWidth="1"
+                strokeDasharray="2 2"
+              />
+              {hoverActual && (
+                <circle
+                  cx={toX(hoverActual.ts)}
+                  cy={toY(hoverActual.val)}
+                  r="4"
+                  fill={accentColor}
+                  stroke={isDark ? '#0f172a' : '#ffffff'}
+                  strokeWidth="1.5"
+                />
+              )}
+              {hoverPred && (
+                <circle
+                  cx={toX(hoverPred.ts)}
+                  cy={toY(hoverPred.val)}
+                  r="4"
+                  fill="#2dd4bf"
+                  stroke={isDark ? '#0f172a' : '#ffffff'}
+                  strokeWidth="1.5"
+                />
+              )}
+            </g>
+          )}
+
+          <text x={padL} y={h - 10} className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]">
+            {formatAxis(minTs)}
+          </text>
+          <text
+            x={w - padR}
+            y={h - 10}
+            textAnchor="end"
+            className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]"
+          >
+            {formatAxis(maxTs)}
+          </text>
+        </svg>
+
+        {hoverTs !== null && (hoverActual || hoverPred) && (
+          <div className="mt-2 flex flex-wrap items-center gap-5 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+            <span>Waktu: {formatAxis((hoverActual || hoverPred)!.ts)}</span>
+            {hoverActual && <span>Aktual: {hoverActual.val.toFixed(4)} {unit}</span>}
+            {hoverPred && <span>Prediksi: {hoverPred.val.toFixed(4)} {unit}</span>}
+            {hoverNaif && <span>Naif: {hoverNaif.val.toFixed(4)} {unit}</span>}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [isDark, setIsDark] = useState(true);
+  const [tab, setTab] = useState<TabKey>('pantau');
+  const [range, setRange] = useState<RangeKey>('24h');
+  const [sensorRows, setSensorRows] = useState<SensorRow[]>([]);
+  const [predRows, setPredRows] = useState<PredRow[]>([]);
+  const [futureRows, setFutureRows] = useState<PredRow[]>([]);
+  const [modePrediksi, setModePrediksi] = useState<string>('-');
+  const [versiModel, setVersiModel] = useState<string>('-');
+  const [sumberAktif, setSumberAktif] = useState<string>('Memuat Firebase...');
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<ProjectFile>(PROJECT_FILES[0]);
+  const [copiedName, setCopiedName] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+  }, [isDark]);
+
+  async function muatDariFirebase() {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [historyRes, currentRes, predRes] = await Promise.all([
+        fetch(`${FIREBASE_BASE}/device/history.json`),
+        fetch(`${FIREBASE_BASE}/device/current.json`),
+        fetch(`${FIREBASE_BASE}/prediksi_live.json`),
+      ]);
+      if (!historyRes.ok) {
+        throw new Error(
+          `Firebase RTDB mengembalikan status ${historyRes.status}. Pastikan path /device/history bisa diakses atau jalankan dashboard.py dengan service account.`
+        );
+      }
+      const historyJson = await historyRes.json();
+      const currentJson = currentRes.ok ? await currentRes.json() : null;
+
+      const entries: [string, Record<string, unknown>][] = [];
+      if (Array.isArray(historyJson)) {
+        historyJson.forEach((v, i) => {
+          if (v && typeof v === 'object') entries.push([String(i), v as Record<string, unknown>]);
+        });
+      } else if (historyJson && typeof historyJson === 'object') {
+        Object.entries(historyJson).forEach(([k, v]) => {
+          if (v && typeof v === 'object') entries.push([k, v as Record<string, unknown>]);
+        });
+      }
+      if (currentJson && typeof currentJson === 'object' && currentJson.waktu) {
+        entries.push(['current', currentJson as Record<string, unknown>]);
+      }
+
+      const byKey = new Map<string, SensorRow>();
+      for (const [key, item] of entries) {
+        const ts = parseTimeMs(item.waktu);
+        if (ts === null) continue;
+        const rounded = Math.round(ts / 300000) * 300000;
+        const dedupKey = `${rounded}_${key === 'current' ? 'cur' : key}`;
+        byKey.set(dedupKey, {
+          idData: key,
+          ts: rounded,
+          waktuAsli: String(item.waktu || formatWib(ts)),
+          waktuLabel: formatAxis(rounded),
+          nh3: toNum(item.nh3_mgl),
+          nh3Ppm: toNum(item.nh3_ppm),
+          suhu: toNum(item.suhu_c ?? item.suhu),
+          ph: toNum(item.ph),
+          status: String(item.status ?? item.catatan ?? ''),
+          phSensor: toBool(item.ph_sensor),
+          suhuSensor: toBool(item.suhu_sensor),
+          tan: toNum(item.tan),
+        });
+      }
+
+      const parsed = Array.from(byKey.values()).sort((a, b) => a.ts - b.ts);
+      setSensorRows(parsed);
+
+      if (predRes.ok) {
+        const predJson = await predRes.json();
+        if (predJson && typeof predJson === 'object') {
+          const hist = Array.isArray(predJson.riwayat_prakiraan) ? predJson.riwayat_prakiraan : [];
+          const fut = Array.isArray(predJson.prakiraan_terbaru) ? predJson.prakiraan_terbaru : [];
+          setPredRows(
+            hist
+              .map((r: Record<string, unknown>) => ({
+                targetTs: parseTimeMs(r.waktu_target) || 0,
+                waktuTarget: String(r.waktu_target || ''),
+                menitKeDepan: Number(r.menit_ke_depan || 30),
+                prediksi: Number(r.prediksi || 0),
+                naif: Number(r.naif || 0),
+                aktual: toNum(r.aktual),
+              }))
+              .filter((r: PredRow) => r.targetTs > 0)
+          );
+          setFutureRows(
+            fut
+              .map((r: Record<string, unknown>) => ({
+                targetTs: parseTimeMs(r.waktu_target) || 0,
+                waktuTarget: String(r.waktu_target || ''),
+                menitKeDepan: Number(r.menit_ke_depan || 0),
+                prediksi: Number(r.prediksi || 0),
+                naif: Number(r.naif || 0),
+                aktual: null,
+              }))
+              .filter((r: PredRow) => r.targetTs > 0)
+          );
+          setModePrediksi(predJson.aktif?.mode || predJson.rapor_terakhir?.mode || '-');
+          setVersiModel(predJson.aktif?.versi || predJson.rapor_terakhir?.versi_aktif || '-');
+        }
+      }
+      setSumberAktif('Firebase /device/history');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal membaca Firebase RTDB.');
+      setSumberAktif('Gagal memuat Firebase');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    muatDariFirebase();
+  }, []);
+
+  function handleCsvUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const rows = parseCsvText(String(reader.result || ''));
+        if (rows.length === 0) {
+          throw new Error('Tidak ada baris waktu valid yang terbaca dari CSV.');
+        }
+        setSensorRows(rows);
+        setPredRows([]);
+        setFutureRows([]);
+        setSumberAktif(`CSV (${file.name})`);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses CSV.');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  const dedupedSensor = useMemo(() => {
+    const map = new Map<number, SensorRow>();
+    for (const r of sensorRows) {
+      if (!map.has(r.ts) || r.idData !== 'current') {
+        map.set(r.ts, r);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.ts - b.ts);
+  }, [sensorRows]);
+
+  const filteredSensor = useMemo(() => {
+    if (dedupedSensor.length === 0 || range === 'all') return dedupedSensor;
+    const maxTs = dedupedSensor[dedupedSensor.length - 1].ts;
+    const hours = range === '6h' ? 6 : 24;
+    const cutoff = maxTs - hours * 3600 * 1000;
+    return dedupedSensor.filter((r) => r.ts >= cutoff);
+  }, [dedupedSensor, range]);
+
+  const filteredPred = useMemo(() => {
+    const byHorizon = predRows.filter((r) => r.menitKeDepan === 30);
+    if (byHorizon.length === 0 || range === 'all') return byHorizon;
+    const maxTs =
+      dedupedSensor.length > 0
+        ? dedupedSensor[dedupedSensor.length - 1].ts
+        : byHorizon[byHorizon.length - 1].targetTs;
+    const hours = range === '6h' ? 6 : 24;
+    const cutoff = maxTs - hours * 3600 * 1000;
+    return byHorizon.filter((r) => r.targetTs >= cutoff);
+  }, [predRows, dedupedSensor, range]);
+
+  const latestValid = useMemo(() => {
+    for (let i = dedupedSensor.length - 1; i >= 0; i--) {
+      if (dedupedSensor[i].nh3 !== null) return dedupedSensor[i];
+    }
+    return null;
+  }, [dedupedSensor]);
+
+  const maeStats = useMemo(() => {
+    const matured = filteredPred.filter((r) => r.aktual !== null);
+    if (matured.length === 0) return null;
+    const maeModel =
+      matured.reduce((acc, r) => acc + Math.abs(r.prediksi - (r.aktual ?? 0)), 0) / matured.length;
+    const maeNaif =
+      matured.reduce((acc, r) => acc + Math.abs(r.naif - (r.aktual ?? 0)), 0) / matured.length;
+    const imp = maeNaif > 0 ? (1 - maeModel / maeNaif) * 100 : 0;
+    return { maeModel, maeNaif, imp, n: matured.length };
+  }, [filteredPred]);
+
+  const tableRowsDesc = useMemo(() => {
+    return sensorRows
+      .filter((r) => r.idData !== 'current')
+      .slice()
+      .sort((a, b) => b.waktuAsli.localeCompare(a.waktuAsli));
+  }, [sensorRows]);
+
+  function downloadHistoryCsv() {
+    const header = [
+      'Waktu (WIB)',
+      'Suhu (°C)',
+      'pH Air',
+      'Amonia NH3 (ppm)',
+      'Status',
+      'ID Data',
+      'nh3_mgl',
+      'ph_sensor',
+      'suhu_sensor',
+      'tan',
+    ];
+    const lines = [header.join(',')];
+    for (const r of tableRowsDesc) {
+      lines.push(
+        [
+          r.waktuAsli,
+          r.suhu ?? '',
+          r.ph ?? '',
+          r.nh3Ppm ?? '',
+          r.status,
+          r.idData,
+          r.nh3 ?? '',
+          r.phSensor ?? '',
+          r.suhuSensor ?? '',
+          r.tan ?? '',
+        ].join(',')
+      );
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `data_riwayat_sensor_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function copyFileContent(file: ProjectFile) {
+    navigator.clipboard.writeText(file.content);
+    setCopiedName(file.name);
+    setTimeout(() => setCopiedName(null), 1800);
+  }
+
+  function downloadFileContent(file: ProjectFile) {
+    const blob = new Blob([file.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name.split('/').pop() || file.name;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const zona = zonaText(latestValid?.nh3 ?? null);
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#07090E] text-slate-900 dark:text-slate-100 transition-colors">
+      <header className="bg-white dark:bg-[#0B0E17] border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
+          <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+            Amonia Kolam Nila
+          </span>
+
+          <nav className="flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
+            <button
+              type="button"
+              onClick={() => setTab('pantau')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'pantau'
+                  ? 'text-slate-900 dark:text-white border-b-2 border-cyan-500'
+                  : 'hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Pantau Data
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('berkas')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'berkas'
+                  ? 'text-slate-900 dark:text-white border-b-2 border-cyan-500'
+                  : 'hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Berkas Python
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('panduan')}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors ${
+                tab === 'panduan'
+                  ? 'text-slate-900 dark:text-white border-b-2 border-cyan-500'
+                  : 'hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Panduan GitHub
+            </button>
+          </nav>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('pantau');
+                muatDariFirebase();
+              }}
+              disabled={loading}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-600 rounded-md hover:bg-cyan-500 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Muat Firebase
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-6 py-6 space-y-6">
+        <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Pemantauan Amonia &amp; Pembanding Prediksi Berkelanjutan
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              Setelah model selesai dilatih (<span className="font-mono">latih_terus.py --terus</span>) dan loop prediksi berjalan (<span className="font-mono">predict_loop.py</span>), prediksi berjalan terus-menerus setiap 5 menit dan garis pembanding Aktual vs Prediksi muncul otomatis.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setIsDark((d) => !d)}
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {isDark ? 'Mode Terang' : 'Mode Gelap'}
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".csv"
+              onChange={handleCsvUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Unggah CSV
+            </button>
+          </div>
+        </div>
+
+        {errorMsg && (
+          <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-md p-4 text-xs text-rose-800 dark:text-rose-200">
+            {errorMsg}
+          </div>
+        )}
+
+        {tab === 'pantau' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                <div className="text-xs text-slate-500 dark:text-slate-400">NH3 Terakhir</div>
+                <div className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
+                  {latestValid?.nh3 !== null && latestValid?.nh3 !== undefined
+                    ? latestValid.nh3.toFixed(4)
+                    : '-'}
+                  <span className="text-xs font-normal text-slate-400 dark:text-slate-500 ml-1">mg/L</span>
+                </div>
+                <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                  {latestValid ? latestValid.waktuLabel : '-'}
+                </div>
+              </div>
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Status Zona (NH3)</div>
+                <div className={`mt-2 text-sm font-semibold ${zona.colorClass}`}>{zona.label}</div>
+              </div>
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Suhu / pH Terakhir</div>
+                <div className="mt-1 text-lg font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                  {latestValid?.suhu !== null && latestValid?.suhu !== undefined
+                    ? `${latestValid.suhu.toFixed(1)} °C`
+                    : '-'}{' '}
+                  / {latestValid?.ph !== null && latestValid?.ph !== undefined ? latestValid.ph.toFixed(2) : '-'}
+                </div>
+              </div>
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Model / Mode</div>
+                <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                  {versiModel} · {modePrediksi.toUpperCase()}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  {predRows.length === 0 ? 'Menunggu predict_loop.py' : `${predRows.length} titik prakiraan`}
+                </div>
+              </div>
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Sumber &amp; Jumlah Titik</div>
+                <div className="mt-1 text-sm font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                  {sumberAktif}
+                </div>
+                <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                  {tableRowsDesc.length} riwayat
+                </div>
+              </div>
+            </div>
+
+            {dedupedSensor.length === 0 ? (
+              <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-8 text-center space-y-3">
+                <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {loading ? 'Sedang mengambil data dari Firebase...' : 'Belum ada data sensor yang tampil'}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-400 max-w-xl mx-auto">
+                  Klik <strong>Muat Firebase</strong> untuk memuat ulang dari <span className="font-mono">/device/history</span>, atau unggah berkas <span className="font-mono">data_amonia.csv</span>.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md">
+                    {(['6h', '24h', 'all'] as RangeKey[]).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => setRange(r)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                          range === r
+                            ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {r === '6h' ? '6 jam' : r === '24h' ? '24 jam' : 'Semua'}
+                      </button>
+                    ))}
+                  </div>
+
+                  {maeStats ? (
+                    <div className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      MAE Model 30m: {maeStats.maeModel.toFixed(4)} · MAE Naif 30m: {maeStats.maeNaif.toFixed(4)} · Perbaikan:{' '}
+                      {maeStats.imp >= 0 ? `+${maeStats.imp.toFixed(1)}%` : `${maeStats.imp.toFixed(1)}%`} (n={maeStats.n})
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      Pembanding Prediksi 30 menit &amp; MAE akan muncul setelah <span className="font-mono">predict_loop.py</span> sinkron ke <span className="font-mono">/prediksi_live</span>.
+                    </div>
+                  )}
+                </div>
+
+                <TelemetryChart
+                  title="Grafik Pembanding NH3 — Aktual vs Prediksi 30 Menit vs Naif"
+                  unit="mg/L"
+                  accentColor="#06b6d4"
+                  isDark={isDark}
+                  actualSeries={filteredSensor.map((r) => ({ ts: r.ts, val: r.nh3 }))}
+                  predSeries={filteredPred.map((r) => ({ ts: r.targetTs, val: r.prediksi }))}
+                  naifSeries={filteredPred.map((r) => ({ ts: r.targetTs, val: r.naif }))}
+                  futureSeries={
+                    futureRows.filter((r) => r.menitKeDepan === 30).length > 0 && latestValid && latestValid.nh3 !== null
+                      ? [
+                          { ts: latestValid.ts, val: latestValid.nh3 },
+                          ...futureRows
+                            .filter((r) => r.menitKeDepan === 30)
+                            .map((r) => ({ ts: r.targetTs, val: r.prediksi })),
+                        ]
+                      : []
+                  }
+                  thresholds={[
+                    { value: BATAS_WASPADA, label: `Waspada (${BATAS_WASPADA})`, color: '#f59e0b' },
+                    { value: BATAS_BAHAYA, label: `Bahaya (${BATAS_BAHAYA})`, color: '#ef4444' },
+                  ]}
+                />
+
+                <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                        Tabel Data Riwayat — Seluruh data riwayat
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Menampilkan {tableRowsDesc.length} baris terbaru dari Firebase / CSV
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={downloadHistoryCsv}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Unduh Data Ini (CSV)
+                    </button>
+                  </div>
+
+                  <div className="overflow-x-auto max-h-[440px]">
+                    <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                      <thead className="bg-slate-100 dark:bg-[#111827] text-slate-600 dark:text-slate-300 sticky top-0 border-b border-slate-200 dark:border-slate-800">
+                        <tr>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap">Waktu (WIB)</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">Suhu (°C)</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">pH Air</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">Amonia NH3 (ppm)</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap">Status</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap">ID Data</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">nh3_mgl</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-center">ph_sensor</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-center">suhu_sensor</th>
+                          <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">tan</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80 text-slate-800 dark:text-slate-200">
+                        {tableRowsDesc.slice(0, 300).map((r) => (
+                          <tr key={`${r.idData}_${r.waktuAsli}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="px-4 py-2 whitespace-nowrap">{r.waktuAsli}</td>
+                            <td className="px-4 py-2 whitespace-nowrap text-right">{r.suhu ?? '-'}</td>
+                            <td className="px-4 py-2 whitespace-nowrap text-right">
+                              {r.ph !== null ? r.ph.toFixed(4) : '-'}
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap text-right">
+                              {r.nh3Ppm !== null ? r.nh3Ppm.toFixed(4) : '-'}
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap">{r.status || '-'}</td>
+                            <td className="px-4 py-2 whitespace-nowrap text-slate-500 dark:text-slate-400">{r.idData}</td>
+                            <td className="px-4 py-2 whitespace-nowrap text-right">
+                              {r.nh3 !== null ? r.nh3.toFixed(4) : '-'}
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap text-center">
+                              <input type="checkbox" checked={Boolean(r.phSensor)} readOnly className="accent-cyan-500" />
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap text-center">
+                              <input type="checkbox" checked={Boolean(r.suhuSensor)} readOnly className="accent-cyan-500" />
+                            </td>
+                            <td className="px-4 py-2 whitespace-nowrap text-right">{r.tan ?? '-'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {tab === 'berkas' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-4 bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-200 dark:divide-slate-800 self-start">
+              {PROJECT_FILES.map((file) => {
+                const active = selectedFile.name === file.name;
+                return (
+                  <button
+                    key={file.name}
+                    type="button"
+                    onClick={() => setSelectedFile(file)}
+                    className={`w-full text-left px-4 py-3 transition-colors ${
+                      active
+                        ? 'bg-cyan-600 text-white'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    <div className="text-xs font-mono font-semibold">{file.name}</div>
+                    <div className={`text-xs mt-0.5 ${active ? 'text-cyan-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                      {file.role}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="lg:col-span-8 bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-mono font-semibold text-slate-900 dark:text-slate-100">
+                    {selectedFile.name}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{selectedFile.role}</div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => copyFileContent(selectedFile)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+                  >
+                    {copiedName === selectedFile.name ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        Tersalin
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Salin
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadFileContent(selectedFile)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-cyan-600 rounded hover:bg-cyan-500 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Unduh
+                  </button>
+                </div>
+              </div>
+              <pre className="p-4 text-xs font-mono text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-[#07090E] overflow-x-auto max-h-[600px] leading-relaxed">
+                {selectedFile.content}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {tab === 'panduan' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-6 space-y-4">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                1. Push Proyek ke GitHub dari Windows
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Unduh berkas dari tab <strong>Berkas Python</strong> ke folder <span className="font-mono">Time-Series-Library</span> (atau folder proyek khusus). Buat repositori baru di GitHub, lalu jalankan perintah ini di terminal:
+              </p>
+              <pre className="p-3 text-xs font-mono bg-slate-900 dark:bg-[#07090E] text-slate-100 border border-slate-800 rounded overflow-x-auto">
+{`git init
+git add config.py dashboard.py predict_loop.py latih_terus.py simulasi.py jalankan_semua.bat requirements.txt README.md .gitignore .env.example .streamlit/config.toml .streamlit/secrets.toml.example
+git commit -m "Sistem pemantau amonia kolam nila"
+git branch -M main
+git remote add origin https://github.com/USERNAME/NAMA-REPO.git
+git push -u origin main`}
+              </pre>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                File <span className="font-mono">.gitignore</span> otomatis menahan file rahasia (<span className="font-mono">.env</span>, JSON service account, <span className="font-mono">secrets.toml</span>) agar tidak ikut ter-upload ke GitHub.
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-6 space-y-4">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                2. Publish Online di Streamlit Community Cloud
+              </h2>
+              <ol className="text-xs text-slate-600 dark:text-slate-300 space-y-2 list-decimal list-inside leading-relaxed">
+                <li>
+                  Buka <span className="font-mono text-cyan-500">https://share.streamlit.io</span> dan login memakai akun GitHub Anda.
+                </li>
+                <li>
+                  Klik <strong>Create app</strong> → pilih repositori GitHub Anda, branch <span className="font-mono">main</span>, dan Main file path: <span className="font-mono">dashboard.py</span>.
+                </li>
+                <li>
+                  Buka <strong>Advanced settings → Secrets</strong>, tempel isi <span className="font-mono">.streamlit/secrets.toml.example</span> lalu lengkapi bagian <span className="font-mono">[firebase.service_account]</span> dari file JSON Firebase Anda.
+                </li>
+                <li>
+                  Klik <strong>Deploy</strong>. Untuk menampilkan hasil prediksi secara online, jalankan <span className="font-mono">jalankan_semua.bat</span> di Windows sehingga <span className="font-mono">predict_loop.py</span> menyinkronkan prediksi ke node <span className="font-mono">/prediksi_live</span>.
+                </li>
+              </ol>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

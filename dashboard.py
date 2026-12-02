@@ -709,7 +709,7 @@ def main() -> None:
     )
 
     # =================== TABEL AKTUAL VS HYBRID & AKURASI ===================
-    st.subheader("Tabel Perbandingan: Data Aktual vs Data Hybrid & Akurasi")
+    st.subheader("Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data Hybrid & Akurasi")
     sumber_hybrid = prak_rentang.copy() if not prak_rentang.empty else pd.DataFrame(
         columns=["waktu_target", "prediksi", "aktual"]
     )
@@ -741,19 +741,23 @@ def main() -> None:
                 df_akt_valid = df_akt_valid.dropna(subset=["_w5"])
                 peta_aktual_5m = dict(zip(df_akt_valid["_w5"], df_akt_valid["nh3_mgl"].astype(float)))
 
-        sumber_hybrid = sumber_hybrid.dropna(subset=["waktu_target"]).sort_values(
-            "waktu_target", ascending=False
+        sumber_hybrid = sumber_hybrid.dropna(subset=["waktu_target"]).copy()
+        sumber_hybrid["_wt5"] = pd.to_datetime(sumber_hybrid["waktu_target"], errors="coerce").dt.round("5min")
+        sumber_hybrid = (
+            sumber_hybrid[sumber_hybrid["_wt5"].notna() & (sumber_hybrid["_wt5"].dt.minute % 30 == 0)]
+            .drop_duplicates(subset=["_wt5"], keep="first")
+            .sort_values("_wt5", ascending=False)
         )
 
         baris_banding = []
         idx_waktu = []
         daftar_akurasi = []
         for _, r in sumber_hybrid.iterrows():
-            wt = pd.Timestamp(r["waktu_target"])
+            wt = pd.Timestamp(r["_wt5"])
             hyb = pd.to_numeric(r.get("prediksi"), errors="coerce")
             akt = pd.to_numeric(r.get("aktual"), errors="coerce")
             if pd.isna(akt) and peta_aktual_5m:
-                akt = peta_aktual_5m.get(wt.round("5min"), np.nan)
+                akt = peta_aktual_5m.get(wt, np.nan)
 
             acc_val: Optional[float] = None
             if pd.notna(akt) and pd.notna(hyb):
@@ -781,24 +785,27 @@ def main() -> None:
                 }
             )
 
-        df_banding = pd.DataFrame(baris_banding, index=pd.Index(idx_waktu, name="Waktu Target (WIB)"))
-        if daftar_akurasi:
-            st.caption(
-                f"Rata-rata akurasi Hybrid ({len(daftar_akurasi)} titik matang pada rentang {rentang}): "
-                f"**{float(np.mean(daftar_akurasi)):.2f}%** · Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+        if baris_banding:
+            df_banding = pd.DataFrame(baris_banding, index=pd.Index(idx_waktu, name="Waktu Target (WIB)"))
+            if daftar_akurasi:
+                st.caption(
+                    f"Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi Hybrid ({len(daftar_akurasi)} titik matang pada rentang {rentang}): "
+                    f"**{float(np.mean(daftar_akurasi)):.2f}%** · Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+                )
+            else:
+                st.caption(
+                    "Interval tiap 30 menit (:00 & :30 WIB) · Menunggu data aktual untuk menghitung persentase akurasi. "
+                    "Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+                )
+            st.dataframe(df_banding, use_container_width=True, height=340)
+            st.download_button(
+                label="Unduh Tabel Akurasi (CSV)",
+                data=df_banding.to_csv(index=True).encode("utf-8"),
+                file_name=f"aktual_vs_hybrid_akurasi_30m_{sekarang_lokal():%Y%m%d_%H%M}.csv",
+                mime="text/csv",
             )
         else:
-            st.caption(
-                "Menunggu data aktual 30 menit ke depan untuk menghitung persentase akurasi. "
-                "Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
-            )
-        st.dataframe(df_banding, use_container_width=True, height=340)
-        st.download_button(
-            label="Unduh Tabel Akurasi (CSV)",
-            data=df_banding.to_csv(index=True).encode("utf-8"),
-            file_name=f"aktual_vs_hybrid_akurasi_{sekarang_lokal():%Y%m%d_%H%M}.csv",
-            mime="text/csv",
-        )
+            st.info("Menunggu titik prediksi pada kelipatan 30 menit (:00 / :30 WIB).")
     else:
         st.info("Belum ada data prediksi 30 menit dari model Hybrid untuk ditampilkan pada tabel perbandingan.")
 

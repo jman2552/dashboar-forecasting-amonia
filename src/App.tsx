@@ -648,6 +648,7 @@ export default function App() {
 
     for (const r of all30) {
       const rounded = Math.round(r.targetTs / 300000) * 300000;
+      if (rounded % 1800000 !== 0) continue;
       const akt = r.aktual !== null ? r.aktual : (sensorByTs.get(rounded) ?? null);
       let acc: number | null = null;
       if (akt !== null && Number.isFinite(r.prediksi)) {
@@ -659,8 +660,8 @@ export default function App() {
       }
       if (!byTarget.has(rounded)) {
         byTarget.set(rounded, {
-          targetTs: r.targetTs,
-          waktuTarget: r.waktuTarget || formatWib(r.targetTs).slice(0, 16),
+          targetTs: rounded,
+          waktuTarget: formatWib(rounded).slice(0, 16),
           aktual: akt,
           hybrid: r.prediksi,
           akurasi: acc,
@@ -1033,12 +1034,12 @@ export default function App() {
                   <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                        Tabel Perbandingan: Data Aktual vs Data Hybrid &amp; Akurasi
+                        Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data Hybrid &amp; Akurasi
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         {hybridComparison.avgAcc !== null
-                          ? `Rata-rata akurasi Hybrid (${hybridComparison.maturedCount} titik matang): ${hybridComparison.avgAcc.toFixed(2)}% · Rumus: max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`
-                          : 'Menunggu data aktual 30 menit ke depan untuk menghitung persentase akurasi.'}
+                          ? `Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi Hybrid (${hybridComparison.maturedCount} titik matang): ${hybridComparison.avgAcc.toFixed(2)}%`
+                          : 'Interval tiap 30 menit (:00 & :30 WIB) · Menunggu data aktual untuk menghitung persentase akurasi.'}
                       </p>
                     </div>
                     {hybridComparison.rows.length > 0 && (

@@ -171,7 +171,14 @@ def muat_data_cloud() -> Dict[str, Any]:
         }
         df_riwayat_sensor = df_riwayat_sensor.rename(columns=peta_judul)
         if "Waktu (WIB)" in df_riwayat_sensor.columns:
-            df_riwayat_sensor = df_riwayat_sensor.sort_values("Waktu (WIB)", ascending=False).reset_index(drop=True)
+            df_riwayat_sensor["_ts_sort"] = pd.to_datetime(
+                df_riwayat_sensor["Waktu (WIB)"], errors="coerce"
+            )
+            df_riwayat_sensor = (
+                df_riwayat_sensor.sort_values("_ts_sort", ascending=False, na_position="last")
+                .drop(columns=["_ts_sort"])
+                .reset_index(drop=True)
+            )
         urutan = [
             "Waktu (WIB)",
             "Suhu (°C)",

@@ -1,36 +1,45 @@
 """
-latih_terus.py - Training FEDformer BERKELANJUTAN untuk prediksi amonia (nh3_mgl, mg/L) 30 menit ke depan.
+latih_terus.py - Training HYBRID BERKELANJUTAN untuk prediksi amonia (nh3_mgl, mg/L) 30 menit ke depan.
 
-Pengganti prediksi_fedformer_final.py. Logika data dan model sama (log1p, model menebak SELISIH dari nilai
-terakhir, normalisasi dari data latih saja, HuberLoss, early stopping, alpha dipilih dari validasi, rata-rata
-beberapa seed). Yang baru: model disimpan, dilatih ulang otomatis, dan hanya diganti jika terbukti lebih baik.
+Gabungan dua program sebelumnya:
+  - prediksi_hybrid.py : FEDformer + DLinear + Naif ("nilai terakhir") dengan bobot dari validasi
+  - latih_terus.py     : model disimpan, dilatih ulang otomatis, dan hanya diganti jika terbukti lebih baik
+
+Rumus prakiraan (semua model menebak SELISIH dari nilai terakhir, data log1p, terstandar):
+    hasil = nilai_terakhir + w_FEDformer * selisih_FEDformer + w_DLinear * selisih_DLinear
+Bobot (>= 0, jumlah <= 1) dipilih dari data VALIDASI, per seed. Sisa bobot (1 - jumlah) jatuh ke Naif.
+Bila tidak ada model yang terbukti mengalahkan Naif di data uji, mode jatuh ke "naif" (semua bobot 0).
 
 Cara pakai (jalankan dari folder Time-Series-Library, atau atur TSLIB_PATH):
   python latih_terus.py --sekali       latih sekali, putuskan apakah model baru dipakai, lalu selesai
   python latih_terus.py --terus        jalan terus: cek tiap CEK_MENIT, latih ulang bila perlu
   python latih_terus.py --prakiraan    cetak prakiraan 30 menit dari model aktif (tanpa training)
-  python latih_terus.py --evaluasi     validasi bergulir (Naif vs FEDformer vs FEDformer+alpha) -> "rapor"
+  python latih_terus.py --evaluasi     validasi bergulir (Naif vs tiap model vs Hybrid) -> "rapor"
   tambahan: --paksa (abaikan model lama, mis. setelah ganti air/kalibrasi), --cek-menit N
 
 Cara kerja satu siklus training:
   1. Data dibagi urut waktu: latih (~80%) | validasi (~10%) | uji (~10%, terbaru). Uji TIDAK dipakai untuk
-     early stopping, memilih learning rate, maupun alpha.
-  2. Learning rate dipilih dari LR_PILIHAN (seed pertama), lalu semua SEEDS dilatih dengan LR terbaik.
-  3. Kandidat diadu di data uji melawan Naif ("nilai terakhir") dan melawan model aktif. Model aktif juga
-     diuji hanya pada window yang target-nya belum pernah dilihatnya (adil).
-  4. Aturan: kandidat dipakai hanya jika mengalahkan Naif sebesar MARGIN_NAIF dan tidak lebih buruk dari model
-     aktif. Jika tidak ada model yang mengalahkan Naif, mode jatuh ke "naif" (alpha 0) dan itu dicatat jujur.
-  5. Ukuran model menyesuaikan jumlah window (kecil/sedang/besar) lewat cfg_untuk().
+     early stopping, memilih learning rate, maupun bobot hybrid.
+  2. Tiap model (FEDformer, DLinear) memilih learning rate dari LR_PILIHAN (seed pertama), lalu semua SEEDS
+     dilatih dengan LR terbaik. Bobot hybrid dipilih per seed dari validasi.
+  3. Kandidat diadu di data uji melawan Naif dan melawan model aktif. Model aktif hanya diuji pada window
+     yang target-nya belum pernah dilihatnya (adil).
+  4. Aturan: kandidat dipakai hanya jika mengalahkan Naif sebesar MARGIN_NAIF dan tidak lebih buruk dari
+     model aktif. Jika tidak ada yang mengalahkan Naif, mode jatuh ke "naif" dan itu dicatat jujur.
+  5. Ukuran FEDformer menyesuaikan jumlah window (kecil/sedang/besar) lewat cfg_untuk().
 
 Berkas di folder artifacts/ (dibaca dashboard):
   aktif.json, status_training.json, rapor_terakhir.json, riwayat_training.csv, log_training.txt,
-  model_<waktu>/ (meta.json + seed*.pt), picu_latih.flag (dashboard menulis ini untuk meminta training),
-  ganti_air.txt (satu waktu per baris, ditulis dashboard).
+  model_<waktu>/ (meta.json + <Model>_seed*.pt), picu_latih.flag (dashboard menulis ini untuk meminta
+  training; isi "paksa" = abaikan model lama), ganti_air.txt (satu waktu per baris, ditulis dashboard).
 
-Untuk loop prediksi: from latih_terus import prakiraan_aktif, ambil_mentah, muat_aktif
+Untuk loop prediksi di dashboard: from latih_terus import prakiraan_aktif, ambil_mentah, muat_aktif
+Model aktif hasil versi lama (FEDformer saja / SEQ_LEN berbeda) tidak kompatibel; otomatis dianggap
+"belum ada model" lalu dilatih ulang.
 """
 import argparse
 import inspect
+import itertools
 import json
 import os
 import shutil
@@ -53,22 +62,34 @@ except ImportError:
     _cfg = None
 
 VERSI = "Fourier"
-MODE_SELECT = "random"            # "random" atau "low"
+MODE_SELECT = "random"            # "random" atau "low" (hanya untuk FEDformer)
 TSLIB_PATH = os.environ.get("TSLIB_PATH", getattr(_cfg, "TSLIB_PATH", "."))                  # folder Time-Series-Library
 ARTIFACT_DIR = os.environ.get("ARTIFACT_DIR", getattr(_cfg, "ARTIFACT_DIR", "artifacts"))
+
+# --- model yang digabung ---
+MODEL_TERSEDIA = ("FEDformer", "DLinear")
+_model_def = ",".join(getattr(_cfg, "MODEL_AKTIF", ["FEDformer", "DLinear"]))
+MODEL_AKTIF = [m.strip() for m in os.environ.get("MODEL_AKTIF", _model_def).split(",") if m.strip()]
+for _m in MODEL_AKTIF:
+    if _m not in MODEL_TERSEDIA:
+        raise SystemExit(f'MODEL_AKTIF berisi "{_m}", yang tersedia: {MODEL_TERSEDIA}.')
+if not MODEL_AKTIF:
+    raise SystemExit("MODEL_AKTIF kosong.")
 
 # --- sumber data ---
 _sumber_def = ",".join(getattr(_cfg, "SUMBER", ["csv", "firebase"]))
 SUMBER = [s.strip() for s in os.environ.get("SUMBER", _sumber_def).split(",") if s.strip()]
-CSV_PATH = os.environ.get("CSV_PATH", getattr(_cfg, "CSV_PATH", "data_amonia.csv"))      # kolom: waktu, nh3_mgl, suhu, ph, catatan
+CSV_PATH = os.environ.get("CSV_PATH", getattr(_cfg, "CSV_PATH", "data_valid_semua.csv"))
+# nama kolom CSV yang dikenali (nama lain dibiarkan); kolom wajib: waktu dan nh3_mgl
+PETA_KOLOM_CSV = {"Waktu": "waktu", "NH3 (mg/L)": "nh3_mgl", "Suhu (°C)": "suhu", "pH": "ph", "Catatan": "catatan"}
 ZONA_WAKTU = getattr(_cfg, "ZONA_WAKTU", "Asia/Jakarta")       # untuk waktu epoch/UTC dari Firebase dan untuk jam "sekarang"
-FIREBASE_TIPE = os.environ.get("FIREBASE_TIPE", getattr(_cfg, "FIREBASE_TIPE", "rtdb"))            # "rtdb" (Realtime Database) atau "firestore"
+FIREBASE_TIPE = os.environ.get("FIREBASE_TIPE", getattr(_cfg, "FIREBASE_TIPE", "rtdb"))            # "rtdb" atau "firestore"
 FIREBASE_KUNCI = os.environ.get("FIREBASE_KUNCI", getattr(_cfg, "FIREBASE_KUNCI", ""))
 FIREBASE_URL = os.environ.get(
     "FIREBASE_URL",
     getattr(_cfg, "FIREBASE_URL", "https://amonia-projet-ta-default-rtdb.asia-southeast1.firebasedatabase.app"),
 )
-FIREBASE_PATH = os.environ.get("FIREBASE_PATH", getattr(_cfg, "FIREBASE_PATH", "device/history"))          # path rtdb ATAU nama koleksi firestore; isinya record datar berfield di bawah
+FIREBASE_PATH = os.environ.get("FIREBASE_PATH", getattr(_cfg, "FIREBASE_PATH", "device/history"))          # path rtdb ATAU nama koleksi firestore
 _ff_def = getattr(_cfg, "FIREBASE_FIELD", {})
 FIREBASE_FIELD = dict(
     waktu=os.environ.get("FIREBASE_FIELD_WAKTU", _ff_def.get("waktu", "waktu")),
@@ -78,10 +99,10 @@ FIREBASE_FIELD = dict(
     catatan=os.environ.get("FIREBASE_FIELD_CATATAN", _ff_def.get("catatan", "status")),
 )
 
-# --- pembersihan data (sama seperti skrip lama) ---
+# --- pembersihan data ---
 DATA_MULAI = "2026-11-25 00:00"   # data sebelum ini dibuang (definisi nh3_mgl berbeda). None = pakai semua
 FITUR = []                        # [] = hanya nh3_mgl. Boleh ["suhu"], ["ph"], atau keduanya
-SEQ_LEN = 48                      # 48 titik x 5 menit = 4 jam yang dilihat model
+SEQ_LEN = 24                      # 24 titik x 5 menit = 2 jam yang dilihat model
 PRED_LEN = 6                      # 6 titik x 5 menit = 30 menit yang ditebak
 PH_LO, PH_HI = 3.0, 10.0
 BUANG_NH3_EKSTREM = True
@@ -89,9 +110,9 @@ BUANG_NH3_SUHU_ANEH = True
 WAKTU_GANTI_AIR = []              # opsional, mis. ["2026-12-03 08:00"]; ditambah isi artifacts/ganti_air.txt
 MIN_EVENT_GANTI_AIR = 3           # fitur "jam sejak ganti air" baru dipakai jika ada >= segini kejadian
 PAKAI_KALENDER = False
-ISI_CELAH_MAKS = 3                # celah <= segini titik berurutan (3 = 15 menit) diisi interpolasi linear.
-                                  # Satu titik kosong memutus 54 window di sekitarnya, jadi ini memulihkan banyak
-                                  # data latih. Celah lebih panjang tetap dibuang. 0 = matikan (perilaku skrip lama).
+ISI_CELAH_MAKS = 3                # celah <= segini titik berurutan (3 = 15 menit) diisi interpolasi linear
+                                  # pada data LATIH. Celah lebih panjang tetap dibuang. 0 = matikan.
+ISI_INPUT_MAKS = 8                # prakiraan: maks. titik hilang di jendela input yang boleh diinterpolasi
 
 # --- kapan melatih ulang (mode --terus) ---
 CEK_MENIT = 30                    # seberapa sering memeriksa kondisi
@@ -106,7 +127,7 @@ RASIO_VAL, RASIO_UJI = 0.10, 0.10
 MIN_WINDOW_TOTAL = 300            # di bawah ini training ditolak (terlalu sedikit untuk dipercaya)
 MIN_TRAIN = 100
 MIN_UJI = 20                      # minimal window uji agar keputusan sah
-MARGIN_NAIF = 0.05                # model harus lebih baik >= 5% dari Naif di data uji agar dipakai
+MARGIN_NAIF = 0.05                # hybrid harus lebih baik >= 5% dari Naif di data uji agar dipakai
 
 # --- evaluasi bergulir (--evaluasi) ---
 FOLD, RASIO_UJI_FOLD = 3, 0.12
@@ -114,10 +135,12 @@ FOLD, RASIO_UJI_FOLD = 3, 0.12
 # --- training ---
 STRIDE = 1
 BATCH = 16
-LR_BAWAAN = 1e-4
-PILIH_LR, LR_PILIHAN = True, [1e-4, 3e-4, 1e-3]
+MOVING_AVG = 25                   # kernel dekomposisi (ganjil)
+LR_BAWAAN = {"FEDformer": 1e-4, "DLinear": 1e-3}
+PILIH_LR = True
+LR_PILIHAN = {"FEDformer": [1e-4, 3e-4, 1e-3], "DLinear": [3e-4, 1e-3, 3e-3]}
 SEEDS = [0, 1, 2]                 # uji cepat: SEEDS = [0] dan PILIH_LR = False
-ALPHAS = np.round(np.arange(0, 1.0001, 0.05), 2)
+ALPHAS = np.round(np.arange(0, 1.0001, 0.05), 2)   # kandidat bobot per model
 # ====================================================================
 
 _v = VERSI.strip().lower()
@@ -139,8 +162,15 @@ FILE_PICU = os.path.join(ARTIFACT_DIR, "picu_latih.flag")
 FILE_GANTI_AIR = os.path.join(ARTIFACT_DIR, "ganti_air.txt")
 KOLOM_RIWAYAT = ["waktu", "alasan_latih", "keputusan", "alasan_keputusan", "versi_baru", "versi_aktif", "tier",
                  "n_titik_valid", "n_window", "lr", "n_uji", "mae_naif", "mae_model_mentah", "mae_model_alpha",
-                 "mae_model_aktif_lama", "perbaikan_vs_naif_persen", "alpha_rata", "detik"]
+                 "mae_model_aktif_lama", "perbaikan_vs_naif_persen", "alpha_rata", "detik",
+                 "mae_mentah_per_model", "bobot_rata"]
+# Catatan nama kolom: mae_model_mentah = rata-rata prediksi mentah semua model (bobot sama, tanpa Naif);
+# mae_model_alpha = HYBRID (nama dipertahankan agar dashboard lama tetap jalan); alpha_rata = rata-rata total bobot model.
 Data = namedtuple("Data", "X0 kol v Xraw mark")
+
+
+class ArtifactTidakCocok(Exception):
+    pass
 
 
 # ------------------------- utilitas -------------------------
@@ -189,8 +219,8 @@ def status(**kw):
 
 
 def cfg_untuk(nw):
-    """Ukuran model menyesuaikan jumlah window. Data kecil = model kecil + dropout besar (cegah overfitting).
-    d_model harus kelipatan n_heads (dan 8). Apa pun yang dipilih, model hanya dipakai bila lolos uji."""
+    """Ukuran FEDformer menyesuaikan jumlah window. Data kecil = model kecil + dropout besar (cegah overfitting).
+    d_model harus kelipatan n_heads. DLinear tidak memakai ukuran ini. Model hanya dipakai bila lolos uji."""
     if nw < 2500:      # sampai ~9 hari data
         return dict(tier="kecil", modes=8, d_model=16, n_heads=4, d_ff=32, e_layers=1, d_layers=1,
                     dropout=0.3, epoch=30, patience=5)
@@ -214,7 +244,11 @@ def _ke_waktu_lokal(s):
 
 
 def baca_csv():
-    df = pd.read_csv(CSV_PATH)
+    df = pd.read_csv(CSV_PATH).rename(columns=PETA_KOLOM_CSV)
+    for wajib in ("waktu", "nh3_mgl"):
+        if wajib not in df.columns:
+            raise SystemExit(f"Kolom '{wajib}' tidak ada di {CSV_PATH}. Kolom yang ditemukan: {list(df.columns)}. "
+                             "Sesuaikan PETA_KOLOM_CSV.")
     df["waktu"] = _ke_waktu_lokal(df["waktu"])
     return df
 
@@ -317,7 +351,7 @@ def siapkan(df, fitur, pakai_ganti_air):
     v = X[kol].notna().all(axis=1).values
     X0 = X[kol]
     Xraw = X0.values.astype(np.float32)
-    Xraw[:, 0] = np.log1p(np.clip(Xraw[:, 0], 0, None))      # amonia: log1p
+    Xraw[:, 0] = np.log1p(np.clip(Xraw[:, 0], 0, None))      # amonia: log1p (NaN tetap NaN)
     return Data(X0, kol, v, Xraw, tanda_waktu(X0.index))
 
 
@@ -400,30 +434,40 @@ class Jendela(Dataset):
 
 
 # ------------------------- model -------------------------
-_MODEL_CLS = None
+_MODEL_CLS = {}
 
 
-def impor_model():
-    global _MODEL_CLS
-    if _MODEL_CLS is None:
-        if TSLIB_PATH not in sys.path:
-            sys.path.insert(0, TSLIB_PATH)
+def impor_model(names=None):
+    """Return {nama: kelas Model} dari Time-Series-Library untuk nama yang diminta."""
+    names = list(names or MODEL_AKTIF)
+    if TSLIB_PATH not in sys.path:
+        sys.path.insert(0, TSLIB_PATH)
+    for n in names:
+        if n in _MODEL_CLS:
+            continue
         try:
-            from models.FEDformer import Model
+            if n == "FEDformer":
+                from models.FEDformer import Model
+            elif n == "DLinear":
+                from models.DLinear import Model
+            else:
+                raise SystemExit(f"Model '{n}' tidak dikenal.")
         except ImportError as e:
-            raise SystemExit(f"Gagal impor FEDformer: {e}\nJalankan dari folder Time-Series-Library atau atur "
+            raise SystemExit(f"Gagal impor {n}: {e}\nJalankan dari folder Time-Series-Library atau atur "
                              "TSLIB_PATH, dan pasang paket yang kurang (pip install matplotlib scipy sympy einops).")
-        _MODEL_CLS = Model
-    return _MODEL_CLS
+        _MODEL_CLS[n] = Model
+    return {n: _MODEL_CLS[n] for n in names}
 
 
-def buat_model(Model, n_fitur, cfg):
+def buat_model(Model, nama, n_fitur, cfg):
     c = SimpleNamespace(
         task_name="long_term_forecast", seq_len=SEQ_LEN, label_len=LABEL_LEN, pred_len=PRED_LEN,
         enc_in=n_fitur, dec_in=n_fitur, c_out=n_fitur, d_model=cfg["d_model"], n_heads=cfg["n_heads"],
         d_ff=cfg["d_ff"], e_layers=cfg["e_layers"], d_layers=cfg["d_layers"], dropout=cfg["dropout"],
-        activation="gelu", moving_avg=25, embed="fixed", freq="t", output_attention=False, factor=1, L=1,
+        activation="gelu", moving_avg=MOVING_AVG, embed="fixed", freq="t", output_attention=False, factor=1, L=1,
         base="legendre", cross_activation="tanh", version=VERSI, mode_select=MODE_SELECT, modes=cfg["modes"])
+    if nama != "FEDformer":
+        return Model(c)
     ingin = dict(version=VERSI, mode_select=MODE_SELECT, modes=cfg["modes"])
     ada = inspect.signature(Model.__init__).parameters
     kw = {k: v for k, v in ingin.items() if k in ada}
@@ -432,12 +476,12 @@ def buat_model(Model, n_fitur, cfg):
     return Model(c, **kw)
 
 
-def buat_model_berseed(Model, seed, n_fitur, cfg):
+def buat_model_berseed(Model, nama, seed, n_fitur, cfg):
     """mode_select='random' memilih frekuensi lewat np.random saat model DIBANGUN. Seed yang sama = frekuensi
     yang sama, jadi bobot tersimpan cocok saat dimuat. Jangan ubah urutan dua baris seed ini."""
     torch.manual_seed(seed)
     np.random.seed(seed)
-    return buat_model(Model, n_fitur, cfg)
+    return buat_model(Model, nama, n_fitur, cfg)
 
 
 def dekoder_input(y):
@@ -456,8 +500,8 @@ def prediksi(model, dl):
     return torch.cat(hasil).numpy()
 
 
-def latih(Model, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=""):
-    model = buat_model_berseed(Model, seed, n_fitur, cfg).to(DEV)
+def latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=""):
+    model = buat_model_berseed(Model, nama, seed, n_fitur, cfg).to(DEV)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.HuberLoss(delta=1.0)
     terbaik, state, sabar, ep_terbaik = float("inf"), None, 0, 0
@@ -481,7 +525,8 @@ def latih(Model, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=""):
             sabar += 1
             if sabar >= cfg["patience"]:
                 break
-    model.load_state_dict(state)
+    if state is not None:
+        model.load_state_dict(state)
     model.eval()
     return model, terbaik, ep_terbaik
 
@@ -496,11 +541,20 @@ def metrik(p, t, mu0, sd0):
     return dict(MAE=float(np.abs(p - t).mean()), RMSE=float(np.sqrt(((p - t) ** 2).mean())))
 
 
-def pilih_alpha(p_va, t_va, b_va, mu0, sd0):
-    """alpha dipilih HANYA dari data validasi (bukan data uji)."""
+def pilih_bobot(P_va, t_va, b_va, mu0, sd0):
+    """Bobot tiap model (>= 0, jumlah <= 1) dipilih HANYA dari data validasi (bukan data uji).
+    Sisa bobot jatuh ke Naif. Jika seri, bobot yang lebih kecil didahulukan."""
     t_mgl = np.expm1(t_va * sd0 + mu0)
-    galat = [np.abs(ke_mgl(b_va + a * (p_va - b_va), mu0, sd0) - t_mgl).mean() for a in ALPHAS]
-    return float(ALPHAS[int(np.argmin(galat))])
+    D = [p - b_va for p in P_va]
+    terbaik, w_terbaik = np.inf, tuple([0.0] * len(P_va))
+    for w in itertools.product(ALPHAS, repeat=len(P_va)):
+        if sum(w) > 1 + 1e-9:
+            continue
+        p = b_va + sum(wi * d for wi, d in zip(w, D))
+        g = np.abs(ke_mgl(p, mu0, sd0) - t_mgl).mean()
+        if g < terbaik - 1e-12:
+            terbaik, w_terbaik = g, w
+    return [float(x) for x in w_terbaik]
 
 
 # ------------------------- artefak -------------------------
@@ -511,21 +565,30 @@ def muat_artifact(dir_path):
     meta = baca_json(os.path.join(dir_path, "meta.json"))
     if meta is None:
         raise FileNotFoundError(f"meta.json tidak ada di {dir_path}")
-    Model = impor_model()
-    models = []
-    for sd_ in meta["seeds"]:
-        m = buat_model_berseed(Model, sd_, len(meta["kol"]), meta["cfg"]).to(DEV)
-        m.load_state_dict(torch.load(os.path.join(dir_path, f"seed{sd_}.pt"), map_location=DEV))
-        m.eval()
-        models.append(m)
+    if "bobot" not in meta or "model_names" not in meta:
+        raise ArtifactTidakCocok("dibuat oleh versi lama (FEDformer saja)")
+    if meta.get("seq_len") != SEQ_LEN or meta.get("pred_len") != PRED_LEN:
+        raise ArtifactTidakCocok(f"seq_len/pred_len model ({meta.get('seq_len')}/{meta.get('pred_len')}) "
+                                 f"beda dengan pengaturan ({SEQ_LEN}/{PRED_LEN})")
+    kelas = impor_model(meta["model_names"])
+    models = {}
+    for nama in meta["model_names"]:
+        models[nama] = []
+        for sd_ in meta["seeds"]:
+            m = buat_model_berseed(kelas[nama], nama, sd_, len(meta["kol"]), meta["cfg"]).to(DEV)
+            m.load_state_dict(torch.load(os.path.join(dir_path, f"{nama}_seed{sd_}.pt"), map_location=DEV))
+            m.eval()
+            models[nama].append(m)
     meta["models"] = models
     meta["dir"] = dir_path
-    meta["alpha_pakai"] = list(meta["alphas"]) if meta["mode"] == "model" else [0.0] * len(models)
+    n = len(meta["model_names"])
+    meta["bobot_pakai"] = ([list(w) for w in meta["bobot"]] if meta["mode"] == "model"
+                           else [[0.0] * n for _ in meta["seeds"]])
     return meta
 
 
 def muat_aktif():
-    """Model aktif (di-cache per versi). None bila belum ada."""
+    """Model aktif (di-cache per versi). None bila belum ada atau tidak kompatibel."""
     ptr = baca_json(PATH_AKTIF)
     if not ptr:
         return None
@@ -534,13 +597,18 @@ def muat_aktif():
     dir_path = os.path.join(ARTIFACT_DIR, ptr["dir"])
     if not os.path.isdir(dir_path):
         return None
-    art = muat_artifact(dir_path)
+    try:
+        art = muat_artifact(dir_path)
+    except ArtifactTidakCocok as e:
+        log(f"Model aktif {ptr['versi']} tidak bisa dipakai ({e}); dianggap belum ada model dan akan dilatih ulang.")
+        art = None
     _CACHE.update(versi=ptr["versi"], art=art)
     return art
 
 
-def prediksi_window(art, data, starts, alphas=None):
-    """Return (prediksi, aktual, naif) dalam mg/L, bentuk (n, PRED_LEN). Normalisasi memakai mu/sd milik artefak."""
+def prediksi_window(art, data, starts, bobot=None):
+    """Return (prediksi, aktual, naif) dalam mg/L, bentuk (n, PRED_LEN). Normalisasi memakai mu/sd milik artefak.
+    bobot: opsional, daftar bobot per seed (urutan = art['model_names']); bawaan = bobot_pakai artefak."""
     mu = np.array(art["mu"], dtype=np.float32)
     sd = np.array(art["sd"], dtype=np.float32)
     X = np.nan_to_num((data.Xraw - mu) / sd).astype(np.float32)
@@ -548,12 +616,20 @@ def prediksi_window(art, data, starts, alphas=None):
     dl = DataLoader(Jendela(X, data.mark, starts), batch_size=256)
     t = np.stack([X[s + SEQ_LEN:s + SEQ_LEN + PRED_LEN, 0] for s in starts])
     b = X[np.array(starts) + SEQ_LEN - 1, 0][:, None]
-    alphas = art["alpha_pakai"] if alphas is None else alphas
-    ps = []
-    for m, a in zip(art["models"], alphas):
-        p = prediksi(m, dl) if a > 0 else np.repeat(b, PRED_LEN, axis=1)
-        ps.append(ke_mgl(b + a * (p - b), mu[0], sd[0]))
-    return (np.mean(ps, axis=0), np.expm1(t * sd[0] + mu[0]),
+    names = art["model_names"]
+    bobot = art["bobot_pakai"] if bobot is None else bobot
+    cache, hasil = {}, []
+    for si in range(len(art["seeds"])):
+        w = bobot[si]
+        gab = b.copy()
+        for ni, nama in enumerate(names):
+            if w[ni] <= 0:
+                continue
+            if (nama, si) not in cache:
+                cache[(nama, si)] = prediksi(art["models"][nama][si], dl)
+            gab = gab + w[ni] * (cache[(nama, si)] - b)
+        hasil.append(ke_mgl(gab, mu[0], sd[0]))
+    return (np.mean(hasil, axis=0), np.expm1(t * sd[0] + mu[0]),
             ke_mgl(np.repeat(b, PRED_LEN, axis=1), mu[0], sd[0]))
 
 
@@ -566,13 +642,31 @@ def bersihkan_lama():
             shutil.rmtree(os.path.join(ARTIFACT_DIR, d), ignore_errors=True)
 
 
+def tambah_riwayat(rapor):
+    baris = {}
+    for k in KOLOM_RIWAYAT:
+        val = rapor.get(k)
+        baris[k] = json.dumps(val) if isinstance(val, (dict, list)) else val
+    ada = os.path.exists(PATH_RIWAYAT)
+    if ada:
+        try:
+            with open(PATH_RIWAYAT, encoding="utf-8") as f:
+                kepala = f.readline().strip().split(",")
+        except OSError:
+            kepala = []
+        if kepala != KOLOM_RIWAYAT:            # format lama: simpan terpisah, mulai berkas baru
+            os.replace(PATH_RIWAYAT, PATH_RIWAYAT.replace(".csv", f"_lama_{sekarang():%Y%m%d_%H%M%S}.csv"))
+            ada = False
+    pd.DataFrame([baris]).to_csv(PATH_RIWAYAT, mode="a", header=not ada, index=False)
+
+
 def _mae(p, t):
     return float(np.abs(p - t).mean())
 
 
 # ------------------------- training + keputusan -------------------------
 def jalankan_training(alasan, paksa=False):
-    """Satu siklus: latih kandidat, uji, putuskan. Return dict rapor (atau None bila dilewati)."""
+    """Satu siklus: latih kandidat hybrid, uji, putuskan. Return dict rapor (atau None bila dilewati)."""
     t0 = time.time()
     status(state="melatih", alasan=alasan, mulai=str(sekarang()), tahap="data", epoch=0)
     df = ambil_mentah()
@@ -581,8 +675,9 @@ def jalankan_training(alasan, paksa=False):
     X0, kol, v, Xraw, mark = data
     semua = semua_window(v)
     nw = len(semua)
-    log(f"Mulai training ({alasan}{', PAKSA' if paksa else ''}) | grid {len(X0)} titik, valid {int(v.sum())} "
-        f"({v.mean():.1%}), window {nw} | {X0.index[0]} -> {X0.index[-1]}")
+    names = list(MODEL_AKTIF)
+    log(f"Mulai training ({alasan}{', PAKSA' if paksa else ''}) | model {names} | grid {len(X0)} titik, "
+        f"valid {int(v.sum())} ({v.mean():.1%}), window {nw} | {X0.index[0]} -> {X0.index[-1]}")
     if v.mean() < 0.3:
         log("PERINGATAN: kurang dari 30% titik valid. Cek format waktu, kolom catatan, dan filter di PENGATURAN.")
     cfg = cfg_untuk(nw)
@@ -625,53 +720,75 @@ def jalankan_training(alasan, paksa=False):
     b_va = X[np.array(va) + SEQ_LEN - 1, 0][:, None]
     dl_tr = DataLoader(Jendela(X, mark, tr), batch_size=BATCH, shuffle=True, drop_last=True)
     dl_va = DataLoader(Jendela(X, mark, va), batch_size=BATCH)
-    log(f"Tier model '{cfg['tier']}' | window latih/val/uji = {len(tr)}/{len(va)}/{len(uji)} | "
+    log(f"Tier FEDformer '{cfg['tier']}' | window latih/val/uji = {len(tr)}/{len(va)}/{len(uji)} | "
         f"d_model={cfg['d_model']} dropout={cfg['dropout']}")
 
-    Model = impor_model()
+    kelas = impor_model(names)
     n_fitur = len(kol)
-    if PILIH_LR and len(LR_PILIHAN) > 1:
-        percobaan = []
-        for lr in LR_PILIHAN:
-            m, lv, ep = latih(Model, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=f"lr={lr:g}")
-            percobaan.append((lv, lr, m, ep))
-        lv0, lr_pakai, m0, ep0 = min(percobaan, key=lambda z: z[0])
-        log("Pilih LR: " + ", ".join(f"{lr:g}->{lv:.4f}" for lv, lr, _, _ in percobaan) + f" | dipakai {lr_pakai:g}")
-        del percobaan
-    else:
-        lr_pakai = LR_BAWAAN
-        m0, lv0, ep0 = latih(Model, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr_pakai, tag=f"seed{SEEDS[0]}")
-    models, vals, eps = [m0], [lv0], [ep0]
-    for seed in SEEDS[1:]:
-        m, lv, ep = latih(Model, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr_pakai, tag=f"seed{seed}")
-        models.append(m), vals.append(lv), eps.append(ep)
-    alphas = [pilih_alpha(prediksi(m, dl_va), t_va, b_va, mu[0], sd[0]) for m in models]
-    log(f"alpha per seed (dari validasi): {alphas}")
+    models = {n: [] for n in names}
+    vals = {n: [] for n in names}
+    eps = {n: [] for n in names}
+    lr_pakai = {}
+    for nama in names:
+        Model = kelas[nama]
+        pilihan = LR_PILIHAN.get(nama, [LR_BAWAAN.get(nama, 1e-4)]) if PILIH_LR else [LR_BAWAAN.get(nama, 1e-4)]
+        if len(pilihan) > 1:
+            percobaan = []
+            for lr in pilihan:
+                m, lv, ep = latih(Model, nama, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr,
+                                  tag=f"{nama} lr={lr:g}")
+                percobaan.append((lv, lr, m, ep))
+            lv0, lr0, m0, ep0 = min(percobaan, key=lambda z: z[0])
+            log(f"Pilih LR {nama}: " + ", ".join(f"{lr:g}->{lv:.4f}" for lv, lr, _, _ in percobaan)
+                + f" | dipakai {lr0:g}")
+            del percobaan
+        else:
+            lr0 = pilihan[0]
+            m0, lv0, ep0 = latih(Model, nama, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr0,
+                                 tag=f"{nama} seed{SEEDS[0]}")
+        lr_pakai[nama] = lr0
+        models[nama].append(m0), vals[nama].append(lv0), eps[nama].append(ep0)
+        for seed in SEEDS[1:]:
+            m, lv, ep = latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr0, tag=f"{nama} seed{seed}")
+            models[nama].append(m), vals[nama].append(lv), eps[nama].append(ep)
+
+    bobot = []
+    for si in range(len(SEEDS)):
+        P = [prediksi(models[n][si], dl_va) for n in names]
+        bobot.append(pilih_bobot(P, t_va, b_va, mu[0], sd[0]))
+    log(f"Bobot hybrid per seed (urutan {names}; sisa = Naif): {bobot}")
 
     # --- simpan kandidat, muat ulang dari disk (menguji jalur yang dipakai prediksi), lalu uji ---
     versi = sekarang().strftime("%Y%m%d_%H%M%S")
     dir_k = os.path.join(ARTIFACT_DIR, f"kandidat_{versi}")
     os.makedirs(dir_k, exist_ok=True)
-    for sd_, m in zip(SEEDS, models):
-        torch.save(m.state_dict(), os.path.join(dir_k, f"seed{sd_}.pt"))
+    for nama in names:
+        for sd_, m in zip(SEEDS, models[nama]):
+            torch.save(m.state_dict(), os.path.join(dir_k, f"{nama}_seed{sd_}.pt"))
     data_sampai = X0.index[int(va[-1]) + SEQ_LEN + PRED_LEN - 1]
     meta = dict(versi=versi, dibuat=str(sekarang()), data_sampai=str(data_sampai), n_valid=int(v.sum()),
                 n_window=int(nw), cfg=cfg, lr=lr_pakai, fitur_pilihan=list(FITUR), pakai_ganti_air=bool(pakai_ga),
                 kol=list(kol), mu=[float(x) for x in mu], sd=[float(x) for x in sd], seeds=list(SEEDS),
-                alphas=[float(a) for a in alphas], epoch_terbaik=eps, val_mae=[round(x, 5) for x in vals],
-                mode="model", alasan_latih=alasan)
+                model_names=names, bobot=bobot, seq_len=SEQ_LEN, pred_len=PRED_LEN, epoch_terbaik=eps,
+                val_mae={n: [round(x, 5) for x in vals[n]] for n in names}, mode="model", alasan_latih=alasan)
     tulis_json(os.path.join(dir_k, "meta.json"), meta)
     cand = muat_artifact(dir_k)
     cek = va[:16]
     dl_cek = DataLoader(Jendela(X, mark, cek), batch_size=16)
-    if not np.allclose(prediksi(models[0], dl_cek), prediksi(cand["models"][0], dl_cek), atol=1e-5):
-        shutil.rmtree(dir_k, ignore_errors=True)
-        raise RuntimeError("Model hasil simpan/muat tidak identik dengan model yang dilatih. Training dibatalkan.")
+    for nama in names:
+        if not np.allclose(prediksi(models[nama][0], dl_cek), prediksi(cand["models"][nama][0], dl_cek), atol=1e-5):
+            shutil.rmtree(dir_k, ignore_errors=True)
+            raise RuntimeError(f"Model {nama} hasil simpan/muat tidak identik dengan yang dilatih. "
+                               "Training dibatalkan.")
 
     status(tahap="uji", pesan="menguji kandidat")
     p, t, n = prediksi_window(cand, data, uji)
-    p_mentah, _, _ = prediksi_window(cand, data, uji, alphas=[1.0] * len(models))
-    mae_n, mae_c, mae_raw = _mae(n, t), _mae(p, t), _mae(p_mentah, t)
+    mae_n, mae_c = _mae(n, t), _mae(p, t)
+    mae_per = {}
+    for ni, nama in enumerate(names):
+        bw = [[1.0 if j == ni else 0.0 for j in range(len(names))] for _ in SEEDS]
+        mae_per[nama] = _mae(prediksi_window(cand, data, uji, bobot=bw)[0], t)
+    mae_raw = _mae(prediksi_window(cand, data, uji, bobot=[[1.0 / len(names)] * len(names) for _ in SEEDS])[0], t)
     layak_c = mae_c < mae_n * (1 - MARGIN_NAIF)
     mae_ch, layak_ch = None, False
     if art_ch is not None and data_ch is not None:
@@ -682,7 +799,7 @@ def jalankan_training(alasan, paksa=False):
     if art_ch is None:
         deploy, mode = True, ("model" if layak_c else "naif")
         ket = ("model pertama, lebih baik dari Naif" if layak_c else
-               "model pertama BELUM mengalahkan Naif di data uji; dipakai mode Naif (alpha 0)")
+               "model pertama BELUM mengalahkan Naif di data uji; dipakai mode Naif (bobot 0)")
         if paksa:
             ket = "paksa: " + ket
     elif layak_c and (not layak_ch or mae_c <= mae_ch):
@@ -695,30 +812,34 @@ def jalankan_training(alasan, paksa=False):
         deploy, mode, ket = False, "naif", "kandidat belum mengalahkan Naif; tetap mode Naif"
 
     perbaikan = (1 - mae_c / mae_n) * 100 if mae_n > 0 else 0.0
-    log(f"UJI ({len(uji)} window, mg/L): Naif {mae_n:.4f} | model mentah {mae_raw:.4f} | model+alpha {mae_c:.4f} "
-        f"({perbaikan:+.1f}% vs Naif)" + (f" | model aktif lama {mae_ch:.4f}" if mae_ch is not None else ""))
+    bobot_rata = {nama: float(np.mean([w[i] for w in bobot])) for i, nama in enumerate(names)}
+    log(f"UJI ({len(uji)} window, mg/L): Naif {mae_n:.4f} | mentah " + ", ".join(
+        f"{k} {x:.4f}" for k, x in mae_per.items()) + f" | HYBRID {mae_c:.4f} ({perbaikan:+.1f}% vs Naif)"
+        + (f" | model aktif lama {mae_ch:.4f}" if mae_ch is not None else ""))
     log(f"KEPUTUSAN: {'PAKAI kandidat' if deploy else 'PERTAHANKAN model aktif'} (mode {mode}) - {ket}")
 
     rapor = dict(waktu=str(sekarang()), alasan_latih=alasan, keputusan="pakai_kandidat" if deploy else "pertahankan",
                  alasan_keputusan=ket, versi_baru=versi if deploy else None,
                  versi_aktif=versi if deploy else (art_ch or {}).get("versi"), mode=mode, tier=cfg["tier"],
-                 n_titik_valid=int(v.sum()), n_window=int(nw), lr=lr_pakai, n_uji=len(uji),
+                 model_names=names, n_titik_valid=int(v.sum()), n_window=int(nw), lr=lr_pakai, n_uji=len(uji),
                  mae_naif=mae_n, mae_model_mentah=mae_raw, mae_model_alpha=mae_c, mae_model_aktif_lama=mae_ch,
-                 perbaikan_vs_naif_persen=perbaikan, alpha_rata=float(np.mean(alphas)), alphas=alphas,
+                 mae_mentah_per_model=mae_per, perbaikan_vs_naif_persen=perbaikan, bobot=bobot,
+                 bobot_rata=bobot_rata, alpha_rata=float(np.mean([sum(w) for w in bobot])),
                  epoch_terbaik=eps, val_mae=vals, detik=round(time.time() - t0, 1))
     if deploy:
         meta["mode"], meta["alasan"] = mode, ket
-        meta["metrik_uji"] = dict(n=len(uji), mae_naif=mae_n, mae_mentah=mae_raw, mae_model_alpha=mae_c)
+        meta["metrik_uji"] = dict(n=len(uji), mae_naif=mae_n, mae_mentah=mae_raw, mae_hybrid=mae_c,
+                                  mae_per_model=mae_per)
         tulis_json(os.path.join(dir_k, "meta.json"), meta)
         final = os.path.join(ARTIFACT_DIR, f"model_{versi}")
         os.replace(dir_k, final)
-        tulis_json(PATH_AKTIF, dict(versi=versi, dir=f"model_{versi}", mode=mode, diperbarui=str(sekarang())))
+        tulis_json(PATH_AKTIF, dict(versi=versi, dir=f"model_{versi}", mode=mode, model_names=names,
+                                    diperbarui=str(sekarang())))
         bersihkan_lama()
     else:
         shutil.rmtree(dir_k, ignore_errors=True)
     tulis_json(PATH_RAPOR, rapor)
-    baris = pd.DataFrame([{k: rapor.get(k) for k in KOLOM_RIWAYAT}])
-    baris.to_csv(PATH_RIWAYAT, mode="a", header=not os.path.exists(PATH_RIWAYAT), index=False)
+    tambah_riwayat(rapor)
     status(state="idle", tahap="selesai", pesan=ket, terakhir_selesai=str(sekarang()), versi_aktif=rapor["versi_aktif"],
            mode=mode)
     return rapor
@@ -749,8 +870,8 @@ def perlu_latih(df, art, terakhir_coba):
 
 
 def loop_terus():
-    log(f"Mode terus-menerus aktif | cek tiap {CEK_MENIT} menit | retrain bila model > {JAM_RETRAIN_MAKS} jam, "
-        f">= {TITIK_BARU_RETRAIN} titik baru, atau ada {FILE_PICU}")
+    log(f"Mode terus-menerus aktif | model {MODEL_AKTIF} | cek tiap {CEK_MENIT} menit | retrain bila model > "
+        f"{JAM_RETRAIN_MAKS} jam, >= {TITIK_BARU_RETRAIN} titik baru, atau ada {FILE_PICU}")
     terakhir_coba = None
     while True:
         diminta = False
@@ -784,8 +905,10 @@ def loop_terus():
 def prakiraan_aktif(df=None):
     """Prakiraan 30 menit dari model aktif TANPA training. Cepat, aman dipanggil tiap 5 menit.
     Return dict: status ('ok' | 'data_basi' | 'menunggu_data' | 'belum_ada_model'), versi, mode,
-    waktu_data_terakhir, umur_menit, nilai_terakhir, alpha, tabel (DataFrame: waktu, menit_ke_depan,
-    prediksi_nh3_mgl, prediksi_mentah_model, naif_nh3_mgl)."""
+    waktu_data_terakhir, umur_menit, nilai_terakhir, alpha (rata-rata total bobot model; 0 = murni Naif),
+    bobot ({model: bobot rata-rata}), n_diisi (titik jendela input yang diisi interpolasi), tabel (DataFrame:
+    waktu, menit_ke_depan, prediksi_nh3_mgl [hybrid], prediksi_mentah_model [rata-rata mentah semua model],
+    mentah_<Model>, naif_nh3_mgl)."""
     art = muat_aktif()
     if art is None:
         return dict(status="belum_ada_model", tabel=None)
@@ -793,19 +916,24 @@ def prakiraan_aktif(df=None):
         df = ambil_mentah()
     d = siapkan(df, art["fitur_pilihan"], art["pakai_ganti_air"])
     X0, kol, v, Xraw, mark = d
-    rr = runs(v)
     info = dict(versi=art["versi"], mode=art["mode"])
-    if not rr or rr[-1][1] - rr[-1][0] < SEQ_LEN:
-        n = (rr[-1][1] - rr[-1][0]) if rr else 0
-        return dict(status="menunggu_data", pesan=f"data valid terbaru {n} titik < {SEQ_LEN}", tabel=None, **info)
-    a_, b_ = rr[-1]
+    rr = runs(v)
+    if not rr:
+        return dict(status="menunggu_data", pesan="tidak ada data valid", tabel=None, **info)
+    b_ = rr[-1][1]
     s0 = b_ - SEQ_LEN
+    if s0 < 0:
+        return dict(status="menunggu_data", pesan="data terlalu pendek untuk jendela input", tabel=None, **info)
+    n_hilang = int((~v[s0:b_]).sum())
+    if n_hilang > ISI_INPUT_MAKS:
+        return dict(status="menunggu_data", tabel=None, **info,
+                    pesan=f"jendela input punya {n_hilang} titik hilang (batas {ISI_INPUT_MAKS})")
     idx_x = X0.index[s0:b_]
     waktu_f = pd.date_range(idx_x[-1] + LANGKAH, periods=PRED_LEN, freq="5min")
     mu = np.array(art["mu"], dtype=np.float32)
     sd = np.array(art["sd"], dtype=np.float32)
-    X = np.nan_to_num((Xraw - mu) / sd).astype(np.float32)
-    xs = X[s0:b_].copy()
+    seg = pd.DataFrame(Xraw[s0:b_]).interpolate(limit_direction="both").values   # data mentah, bukan terstandar
+    xs = ((seg - mu) / sd).astype(np.float32)
     base = float(xs[-1, 0])
     xs[:, 0] -= base
     x = torch.from_numpy(xs)[None].to(DEV)
@@ -813,21 +941,31 @@ def prakiraan_aktif(df=None):
     yd = np.concatenate([xs[-LABEL_LEN:], np.zeros((PRED_LEN, xs.shape[1]), np.float32)])
     y = torch.from_numpy(yd)[None].to(DEV)
     ym = torch.from_numpy(tanda_waktu(idx_x[-LABEL_LEN:].append(waktu_f)))[None].to(DEV)
-    akhir, mentah = [], []
-    for m, a in zip(art["models"], art["alpha_pakai"]):
-        with torch.no_grad():
-            out = m(x, xm, dekoder_input(y), ym)[:, -PRED_LEN:, 0].cpu().numpy()[0] + base
-        mentah.append(ke_mgl(out, mu[0], sd[0]))
-        akhir.append(ke_mgl(base + a * (out - base), mu[0], sd[0]))
+    names = art["model_names"]
+    akhir, mentah = [], {n: [] for n in names}
+    for si in range(len(art["seeds"])):
+        out = {}
+        for nama in names:
+            with torch.no_grad():
+                out[nama] = art["models"][nama][si](x, xm, dekoder_input(y), ym)[:, -PRED_LEN:, 0].cpu().numpy()[0] + base
+            mentah[nama].append(ke_mgl(out[nama], mu[0], sd[0]))
+        w = art["bobot_pakai"][si]
+        gab = base + sum(wi * (out[n] - base) for wi, n in zip(w, names))
+        akhir.append(ke_mgl(gab, mu[0], sd[0]))
     terakhir = float(ke_mgl(np.array([base]), mu[0], sd[0])[0])
+    mentah_rata = {n: np.mean(mentah[n], axis=0) for n in names}
     tabel = pd.DataFrame({
         "waktu": waktu_f, "menit_ke_depan": [5 * (i + 1) for i in range(PRED_LEN)],
-        "prediksi_nh3_mgl": np.mean(akhir, axis=0), "prediksi_mentah_model": np.mean(mentah, axis=0),
-        "naif_nh3_mgl": terakhir})
+        "prediksi_nh3_mgl": np.mean(akhir, axis=0),
+        "prediksi_mentah_model": np.mean([mentah_rata[n] for n in names], axis=0)})
+    for n in names:
+        tabel[f"mentah_{n}"] = mentah_rata[n]
+    tabel["naif_nh3_mgl"] = terakhir
     umur = (sekarang() - idx_x[-1]).total_seconds() / 60
+    bobot_rata = {n: float(np.mean([w[i] for w in art["bobot_pakai"]])) for i, n in enumerate(names)}
     return dict(status="data_basi" if umur > MAKS_UMUR_MENIT else "ok", waktu_data_terakhir=idx_x[-1],
-                umur_menit=round(umur, 1), nilai_terakhir=terakhir, alpha=float(np.mean(art["alpha_pakai"])),
-                tabel=tabel, **info)
+                umur_menit=round(umur, 1), nilai_terakhir=terakhir, alpha=float(sum(bobot_rata.values())),
+                bobot=bobot_rata, n_diisi=n_hilang, tabel=tabel, **info)
 
 
 # ------------------------- evaluasi bergulir ("rapor") -------------------------
@@ -839,21 +977,24 @@ def ringkas(hasil):
     print("\nMAE per fold:")
     print(pv.round(4).to_string())
     naif = pv.loc["Naif (nilai terakhir)"]
-    print("\nPerbaikan dibanding Naif per fold (positif = lebih baik dari Naif):")
-    for m in pv.index:
-        if not m.startswith("Naif"):
-            print((1 - pv.loc[m] / naif).mul(100).round(1).astype(str).add(" %").to_frame(m).T.to_string())
-    alpha = df[df["model"].str.contains(r"\+ alpha")]["alpha"]
-    if len(alpha):
-        print(f"\nalpha terpilih: rata-rata {alpha.mean():.2f} (0 = model tidak dipakai, 1 = model dipakai penuh)")
+    perb = (1 - pv.drop(index="Naif (nilai terakhir)") / naif) * 100
+    print("\nPerbaikan dibanding Naif per fold, % (positif = lebih baik dari Naif):")
+    print(perb.round(1).to_string())
+    hy = df[df["model"] == "Hybrid"]
+    if len(hy):
+        w_kol = [c for c in hy.columns if c.startswith("w_")]
+        print("\nBobot hybrid terpilih per fold (rata-rata seed; sisanya = Naif):")
+        print(hy.groupby("fold")[w_kol].mean().round(2).to_string())
+        print(f"\nRata-rata total bobot model: {hy['total_bobot'].mean():.2f} (0 = murni Naif, 1 = tanpa Naif)")
     return df
 
 
 def evaluasi():
-    Model = impor_model()
     df = ambil_mentah()
     d = siapkan(df, FITUR, len(daftar_ganti_air()) >= MIN_EVENT_GANTI_AIR)
     X0, kol, v, Xraw, mark = d
+    names = list(MODEL_AKTIF)
+    kelas = impor_model(names)
     cfg = cfg_untuk(len(semua_window(v)))
     folds = buat_fold(v)
     ok = [f for f in folds if len(f["tr"]) >= MIN_TRAIN and len(f["va"]) >= 10 and len(f["te"]) >= 10]
@@ -862,7 +1003,6 @@ def evaluasi():
     if not ok:
         print("Window terlalu sedikit untuk validasi bergulir, evaluasi dilewati.")
         return
-    nama = f"FEDformer-{VERSI}"
     hasil = []
     for f in ok:
         va0 = f["va0"]
@@ -875,22 +1015,28 @@ def evaluasi():
         b_va = X[np.array(va) + SEQ_LEN - 1, 0][:, None]
         b_te = X[np.array(te) + SEQ_LEN - 1, 0][:, None]
         print(f"\n##### Fold {f['no']} | window latih/val/uji dipakai = {len(tr)}/{len(va)}/{len(te)} #####")
-        hasil.append(dict(model="Naif (nilai terakhir)", fold=f["no"], seed=0, detik=0.0, alpha=np.nan,
+        hasil.append(dict(model="Naif (nilai terakhir)", fold=f["no"], seed=0, detik=0.0,
                           **metrik(np.repeat(b_te, PRED_LEN, axis=1), t_te, mu[0], sd[0])))
         dl_tr = DataLoader(Jendela(X, mark, tr), batch_size=BATCH, shuffle=True, drop_last=True)
         dl_va = DataLoader(Jendela(X, mark, va), batch_size=BATCH)
         dl_te = DataLoader(Jendela(X, mark, te), batch_size=BATCH)
         for seed in SEEDS:
-            print(f"\n== {nama} | fold {f['no']} | seed {seed} ==")
-            t0 = time.time()
-            model, _, _ = latih(Model, seed, dl_tr, dl_va, t_va, len(kol), cfg, LR_BAWAAN, tag=f"F{f['no']}s{seed}")
-            p_va, p_te = prediksi(model, dl_va), prediksi(model, dl_te)
-            a = pilih_alpha(p_va, t_va, b_va, mu[0], sd[0])
-            dt = time.time() - t0
-            hasil.append(dict(model=nama + " (mentah)", fold=f["no"], seed=seed, detik=dt, alpha=np.nan,
-                              **metrik(p_te, t_te, mu[0], sd[0])))
-            hasil.append(dict(model=nama + " + alpha", fold=f["no"], seed=seed, detik=dt, alpha=a,
-                              **metrik(b_te + a * (p_te - b_te), t_te, mu[0], sd[0])))
+            P_va, P_te, total = {}, {}, 0.0
+            for nama in names:
+                print(f"\n== {nama} | fold {f['no']} | seed {seed} ==")
+                t0 = time.time()
+                m, _, _ = latih(kelas[nama], nama, seed, dl_tr, dl_va, t_va, len(kol), cfg,
+                                LR_BAWAAN.get(nama, 1e-4), tag=f"{nama} F{f['no']}s{seed}")
+                P_va[nama], P_te[nama] = prediksi(m, dl_va), prediksi(m, dl_te)
+                dt = time.time() - t0
+                total += dt
+                hasil.append(dict(model=f"{nama} (mentah)", fold=f["no"], seed=seed, detik=dt,
+                                  **metrik(P_te[nama], t_te, mu[0], sd[0])))
+            w = pilih_bobot([P_va[n] for n in names], t_va, b_va, mu[0], sd[0])
+            p_h = b_te + sum(wi * (P_te[n] - b_te) for wi, n in zip(w, names))
+            hasil.append(dict(model="Hybrid", fold=f["no"], seed=seed, detik=total, total_bobot=float(sum(w)),
+                              **{f"w_{n}": float(wi) for n, wi in zip(names, w)},
+                              **metrik(p_h, t_te, mu[0], sd[0])))
     tab = ringkas(hasil)
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
     tab.to_csv(os.path.join(ARTIFACT_DIR, "rapor_evaluasi.csv"), index=False)
@@ -899,7 +1045,7 @@ def evaluasi():
 
 def main():
     global CEK_MENIT
-    ap = argparse.ArgumentParser(description="Training FEDformer berkelanjutan untuk prediksi amonia")
+    ap = argparse.ArgumentParser(description="Training hybrid FEDformer+DLinear berkelanjutan untuk prediksi amonia")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--sekali", action="store_true", help="latih sekali lalu selesai (bawaan)")
     g.add_argument("--terus", action="store_true", help="jalan terus, latih ulang otomatis")
@@ -910,9 +1056,9 @@ def main():
     a = ap.parse_args()
     if a.cek_menit:
         CEK_MENIT = a.cek_menit
-    impor_model()
-    print(f"device={DEV} | seq_len={SEQ_LEN} pred_len={PRED_LEN} ({PRED_LEN * 5} menit) | versi={VERSI} "
-          f"mode_select={MODE_SELECT} | sumber={SUMBER}")
+    impor_model(MODEL_AKTIF)
+    print(f"device={DEV} | model={MODEL_AKTIF} | seq_len={SEQ_LEN} pred_len={PRED_LEN} ({PRED_LEN * 5} menit) | "
+          f"versi={VERSI} mode_select={MODE_SELECT} | sumber={SUMBER}")
     if a.terus:
         loop_terus()
     elif a.prakiraan:

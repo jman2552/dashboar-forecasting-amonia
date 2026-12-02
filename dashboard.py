@@ -850,7 +850,13 @@ def main() -> None:
             r1, r2, r3 = st.columns(3)
             r1.metric("Naif (Uji)", f"{rapor.get('mae_naif', 0):.4f}")
             r2.metric("Model Mentah", f"{rapor.get('mae_model_mentah', 0):.4f}")
-            r3.metric("Model + Alpha", f"{rapor.get('mae_model_alpha', 0):.4f}")
+            label_hybrid = "Hybrid" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
+            r3.metric(label_hybrid, f"{rapor.get('mae_model_alpha', 0):.4f}")
+            if rapor.get("model_names"):
+                st.write(f"**Model:** `{' + '.join(rapor.get('model_names', []))}`")
+            if isinstance(rapor.get("bobot_rata"), dict):
+                bobot_str = ", ".join(f"{k}: {v:.2f}" for k, v in rapor["bobot_rata"].items())
+                st.write(f"**Bobot Rata-Rata:** {bobot_str}")
             st.write(f"**Keputusan:** `{rapor.get('keputusan', '-')}` (mode: `{rapor.get('mode', '-')}`)")
             st.write(f"**Alasan:** {rapor.get('alasan_keputusan', '-')}")
             with st.expander("Lihat JSON Rapor Lengkap"):
@@ -926,10 +932,12 @@ def main() -> None:
             berkas_csv = st.file_uploader("Pilih berkas CSV", type=["csv"])
             if berkas_csv is not None:
                 try:
-                    df_up = pd.read_csv(berkas_csv)
+                    df_up = pd.read_csv(berkas_csv).rename(
+                        columns={"Waktu": "waktu", "NH3 (mg/L)": "nh3_mgl", "Suhu (°C)": "suhu", "pH": "ph", "Catatan": "catatan"}
+                    )
                     kol_wajib = {"waktu", "nh3_mgl"}
                     if not kol_wajib.issubset(df_up.columns):
-                        st.error(f"CSV tidak valid. Wajib memiliki kolom `waktu` dan `nh3_mgl`. Kolom ada: {list(df_up.columns)}")
+                        st.error(f"CSV tidak valid. Wajib memiliki kolom `waktu` (atau `Waktu`) dan `nh3_mgl` (atau `NH3 (mg/L)`). Kolom ada: {list(df_up.columns)}")
                     else:
                         st.success(f"CSV valid: {len(df_up)} baris, kolom: {', '.join(df_up.columns)}")
                         st.dataframe(df_up.head(5), use_container_width=True)

@@ -30,11 +30,14 @@ def tentukan_path(sumber_csv_arg: str = None):
         root_dir = cwd
         sim_dir = os.path.join(root_dir, "sim")
 
-    sumber_csv = (
-        os.path.abspath(sumber_csv_arg)
-        if sumber_csv_arg
-        else os.path.join(root_dir, "data_amonia.csv")
-    )
+    if sumber_csv_arg:
+        sumber_csv = os.path.abspath(sumber_csv_arg)
+    elif os.path.exists(os.path.join(root_dir, "data_amonia.csv")):
+        sumber_csv = os.path.join(root_dir, "data_amonia.csv")
+    elif os.path.exists(os.path.join(root_dir, "data_valid_semua.csv")):
+        sumber_csv = os.path.join(root_dir, "data_valid_semua.csv")
+    else:
+        sumber_csv = os.path.join(root_dir, "data_amonia.csv")
     return root_dir, sim_dir, sumber_csv
 
 
@@ -65,7 +68,9 @@ def siapkan_simulasi(
             "Letakkan data_amonia.csv di folder Time-Series-Library atau tentukan --sumber-csv."
         )
 
-    df = pd.read_csv(sumber_csv)
+    df = pd.read_csv(sumber_csv).rename(
+        columns={"Waktu": "waktu", "NH3 (mg/L)": "nh3_mgl", "Suhu (°C)": "suhu", "pH": "ph", "Catatan": "catatan"}
+    )
     if "waktu" not in df.columns or "nh3_mgl" not in df.columns:
         raise SystemExit("Dataset CSV wajib memiliki kolom 'waktu' dan 'nh3_mgl'.")
 

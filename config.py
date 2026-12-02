@@ -35,11 +35,22 @@ ZONA_WAKTU = os.environ.get("ZONA_WAKTU", "Asia/Jakarta")
 # --- Path Proyek & Berkas ---
 TSLIB_PATH = os.environ.get("TSLIB_PATH", ".")
 ARTIFACT_DIR = os.environ.get("ARTIFACT_DIR", "artifacts")
-CSV_PATH = os.environ.get("CSV_PATH", "data_amonia.csv")
+
+
+def _default_csv_path() -> str:
+    if os.path.exists("data_amonia.csv"):
+        return "data_amonia.csv"
+    if os.path.exists("data_valid_semua.csv"):
+        return "data_valid_semua.csv"
+    return "data_amonia.csv"
+
+
+CSV_PATH = os.environ.get("CSV_PATH", _default_csv_path())
 DB_PATH = os.environ.get("DB_PATH", "riwayat.db")
 BACKUP_DIR = os.environ.get("BACKUP_DIR", "backups")
 
-# --- Sumber Data ---
+# --- Model & Sumber Data ---
+MODEL_AKTIF = [m.strip() for m in os.environ.get("MODEL_AKTIF", "FEDformer,DLinear").split(",") if m.strip()]
 SUMBER = [s.strip() for s in os.environ.get("SUMBER", "csv,firebase").split(",") if s.strip()]
 
 # --- Konfigurasi Firebase Realtime Database ---

@@ -53,7 +53,7 @@ interface ProjectFile {
 const PROJECT_FILES: ProjectFile[] = [
   { name: 'dashboard.py', role: 'Dasbor Streamlit lokal & Streamlit Cloud', content: dashboardPy },
   { name: 'predict_loop.py', role: 'Loop inferensi 5 menitan ke SQLite & sync Firebase', content: predictLoopPy },
-  { name: 'latih_terus.py', role: 'Training FEDformer berkelanjutan (PENGATURAN terhubung ke config)', content: latihTerusPy },
+  { name: 'latih_terus.py', role: 'Training hybrid FEDformer + DLinear berkelanjutan (PENGATURAN terhubung ke config)', content: latihTerusPy },
   { name: 'config.py', role: 'Konfigurasi terpusat ambang NH3, path, dan Firebase', content: configPy },
   { name: 'simulasi.py', role: 'Simulasi dipercepat di folder sim/', content: simulasiPy },
   { name: 'jalankan_semua.bat', role: 'Peluncur 3 proses di Conda fedformer Windows', content: jalankanBat },

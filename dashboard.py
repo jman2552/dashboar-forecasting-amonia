@@ -216,18 +216,26 @@ def muat_data_cloud() -> Dict[str, Any]:
         for col in ("waktu_dibuat", "waktu_data_terakhir", "waktu_target"):
             if col in df_prak.columns:
                 df_prak[col] = pd.to_datetime(df_prak[col], errors="coerce")
+            else:
+                df_prak[col] = pd.NaT
         for col in ("menit_ke_depan", "prediksi", "prediksi_mentah", "naif", "aktual", "galat_model", "galat_naif"):
             if col in df_prak.columns:
                 df_prak[col] = pd.to_numeric(df_prak[col], errors="coerce")
+            else:
+                df_prak[col] = np.nan
 
     df_terbaru = pd.DataFrame(pred_node.get("prakiraan_terbaru") or [])
     if not df_terbaru.empty:
         for col in ("waktu_dibuat", "waktu_data_terakhir", "waktu_target"):
             if col in df_terbaru.columns:
                 df_terbaru[col] = pd.to_datetime(df_terbaru[col], errors="coerce")
+            else:
+                df_terbaru[col] = pd.NaT
         for col in ("menit_ke_depan", "prediksi", "prediksi_mentah", "naif"):
             if col in df_terbaru.columns:
                 df_terbaru[col] = pd.to_numeric(df_terbaru[col], errors="coerce")
+            else:
+                df_terbaru[col] = np.nan
 
     return dict(
         sumber="cloud",
@@ -372,7 +380,7 @@ def hitung_metrik_perbandingan(df_slice: pd.DataFrame) -> Dict[str, Any]:
         perbaikan_rmse=None,
         n=0,
     )
-    if df_slice.empty:
+    if df_slice.empty or not {"aktual", "prediksi", "naif"}.issubset(df_slice.columns):
         return kosong
     valid = df_slice.dropna(subset=["aktual", "prediksi", "naif"])
     if valid.empty:
@@ -700,6 +708,100 @@ def main() -> None:
         ),
     )
 
+    # =================== TABEL AKTUAL VS HYBRID & AKURASI ===================
+    st.subheader("Tabel Perbandingan: Data Aktual vs Data Hybrid & Akurasi")
+    sumber_hybrid = prak_rentang.copy() if not prak_rentang.empty else pd.DataFrame(
+        columns=["waktu_target", "prediksi", "aktual"]
+    )
+    if (
+        not df_terbaru_30.empty
+        and {"waktu_target", "prediksi"}.issubset(df_terbaru_30.columns)
+    ):
+        terbaru_add = df_terbaru_30[["waktu_target", "prediksi"]].copy()
+        terbaru_add["aktual"] = np.nan
+        if sumber_hybrid.empty:
+            sumber_hybrid = terbaru_add
+        else:
+            existing_wt = set(pd.to_datetime(sumber_hybrid["waktu_target"], errors="coerce").dropna())
+            terbaru_add = terbaru_add[
+                ~pd.to_datetime(terbaru_add["waktu_target"], errors="coerce").isin(existing_wt)
+            ]
+            if not terbaru_add.empty:
+                sumber_hybrid = pd.concat([sumber_hybrid, terbaru_add], ignore_index=True)
+
+    if not sumber_hybrid.empty and {"waktu_target", "prediksi"}.issubset(sumber_hybrid.columns):
+        if "aktual" not in sumber_hybrid.columns:
+            sumber_hybrid["aktual"] = np.nan
+
+        peta_aktual_5m: Dict[pd.Timestamp, float] = {}
+        if not df_aktual.empty and {"waktu", "nh3_mgl"}.issubset(df_aktual.columns):
+            df_akt_valid = df_aktual.dropna(subset=["waktu", "nh3_mgl"]).copy()
+            if not df_akt_valid.empty:
+                df_akt_valid["_w5"] = pd.to_datetime(df_akt_valid["waktu"], errors="coerce").dt.round("5min")
+                df_akt_valid = df_akt_valid.dropna(subset=["_w5"])
+                peta_aktual_5m = dict(zip(df_akt_valid["_w5"], df_akt_valid["nh3_mgl"].astype(float)))
+
+        sumber_hybrid = sumber_hybrid.dropna(subset=["waktu_target"]).sort_values(
+            "waktu_target", ascending=False
+        )
+
+        baris_banding = []
+        idx_waktu = []
+        daftar_akurasi = []
+        for _, r in sumber_hybrid.iterrows():
+            wt = pd.Timestamp(r["waktu_target"])
+            hyb = pd.to_numeric(r.get("prediksi"), errors="coerce")
+            akt = pd.to_numeric(r.get("aktual"), errors="coerce")
+            if pd.isna(akt) and peta_aktual_5m:
+                akt = peta_aktual_5m.get(wt.round("5min"), np.nan)
+
+            acc_val: Optional[float] = None
+            if pd.notna(akt) and pd.notna(hyb):
+                akt_f = float(akt)
+                hyb_f = float(hyb)
+                if akt_f > 0:
+                    acc_val = max(0.0, (1.0 - abs(hyb_f - akt_f) / akt_f) * 100.0)
+                elif abs(hyb_f - akt_f) < 1e-6:
+                    acc_val = 100.0
+
+            if acc_val is not None:
+                daftar_akurasi.append(acc_val)
+                acc_str = f"{acc_val:.2f}%"
+            elif pd.notna(akt):
+                acc_str = "-"
+            else:
+                acc_str = "Menunggu"
+
+            idx_waktu.append(f"{wt:%Y-%m-%d %H:%M}")
+            baris_banding.append(
+                {
+                    "Data Aktual (mg/L)": f"{float(akt):.4f}" if pd.notna(akt) else "Menunggu",
+                    "Data Hybrid (mg/L)": f"{float(hyb):.4f}" if pd.notna(hyb) else "-",
+                    "Akurasi (%)": acc_str,
+                }
+            )
+
+        df_banding = pd.DataFrame(baris_banding, index=pd.Index(idx_waktu, name="Waktu Target (WIB)"))
+        if daftar_akurasi:
+            st.caption(
+                f"Rata-rata akurasi Hybrid ({len(daftar_akurasi)} titik matang pada rentang {rentang}): "
+                f"**{float(np.mean(daftar_akurasi)):.2f}%** · Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+            )
+        else:
+            st.caption(
+                "Menunggu data aktual 30 menit ke depan untuk menghitung persentase akurasi. "
+                "Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+            )
+        st.dataframe(df_banding, use_container_width=True, height=340)
+        st.download_button(
+            label="Unduh Tabel Akurasi (CSV)",
+            data=df_banding.to_csv(index=True).encode("utf-8"),
+            file_name=f"aktual_vs_hybrid_akurasi_{sekarang_lokal():%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("Belum ada data prediksi 30 menit dari model Hybrid untuk ditampilkan pada tabel perbandingan.")
+
     # =================== TABEL DATA RIWAYAT SENSOR ===================
     st.subheader("Tabel Data Riwayat — Seluruh data riwayat")
     df_riw_sensor = data.get("riwayat_sensor")
@@ -787,7 +889,10 @@ def main() -> None:
             f"juga masih di bawah performa Naif ({mae24_n:.4f} mg/L)."
         )
 
-    galat_df = filter_rentang(df_prak_30.dropna(subset=["galat_model", "galat_naif"]), "waktu_target", rentang) if not df_prak_30.empty else pd.DataFrame()
+    if not df_prak_30.empty and {"galat_model", "galat_naif", "waktu_target"}.issubset(df_prak_30.columns):
+        galat_df = filter_rentang(df_prak_30.dropna(subset=["galat_model", "galat_naif"]), "waktu_target", rentang)
+    else:
+        galat_df = pd.DataFrame()
     if not galat_df.empty:
         fig_err = go.Figure()
         fig_err.add_trace(
@@ -854,10 +959,10 @@ def main() -> None:
         st.markdown("**Rapor Uji Terakhir (`rapor_terakhir.json`)**")
         if rapor:
             r1, r2, r3 = st.columns(3)
-            r1.metric("Naif (Uji)", f"{rapor.get('mae_naif', 0):.4f}")
-            r2.metric("Model Mentah", f"{rapor.get('mae_model_mentah', 0):.4f}")
+            r1.metric("Naif (Uji)", f"{(rapor.get('mae_naif') or 0):.4f}")
+            r2.metric("Model Mentah", f"{(rapor.get('mae_model_mentah') or 0):.4f}")
             label_hybrid = "Hybrid" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
-            r3.metric(label_hybrid, f"{rapor.get('mae_model_alpha', 0):.4f}")
+            r3.metric(label_hybrid, f"{(rapor.get('mae_model_alpha') or 0):.4f}")
             if rapor.get("model_names"):
                 st.write(f"**Model:** `{' + '.join(rapor.get('model_names', []))}`")
             if isinstance(rapor.get("bobot_rata"), dict):

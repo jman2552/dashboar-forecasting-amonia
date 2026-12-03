@@ -368,54 +368,43 @@ def filter_rentang(df: pd.DataFrame, col_waktu: str, rentang: str) -> pd.DataFra
 
 
 def hitung_metrik_perbandingan(df_slice: pd.DataFrame) -> Dict[str, Any]:
-    """Hitung MAE, MSE, RMSE (model & Naif) serta % perbaikan untuk pasangan matang."""
+    """Hitung MAE, MSE, RMSE, dan rata-rata akurasi model untuk pasangan matang."""
     kosong: Dict[str, Any] = dict(
         mae_model=None,
         mse_model=None,
         rmse_model=None,
-        mae_naif=None,
-        mse_naif=None,
-        rmse_naif=None,
-        perbaikan_mae=None,
-        perbaikan_rmse=None,
+        akurasi_model=None,
         n=0,
     )
-    if df_slice.empty or not {"aktual", "prediksi", "naif"}.issubset(df_slice.columns):
+    if df_slice.empty or not {"aktual", "prediksi"}.issubset(df_slice.columns):
         return kosong
-    valid = df_slice.dropna(subset=["aktual", "prediksi", "naif"])
+    valid = df_slice.dropna(subset=["aktual", "prediksi"])
     if valid.empty:
         return kosong
 
-    err_m = (valid["prediksi"] - valid["aktual"]).astype(float)
-    err_n = (valid["naif"] - valid["aktual"]).astype(float)
+    akt = valid["aktual"].astype(float)
+    pred = valid["prediksi"].astype(float)
+    err_m = pred - akt
 
     mae_m = float(np.abs(err_m).mean())
     mse_m = float(np.mean(err_m ** 2))
     rmse_m = float(np.sqrt(mse_m))
 
-    mae_n = float(np.abs(err_n).mean())
-    mse_n = float(np.mean(err_n ** 2))
-    rmse_n = float(np.sqrt(mse_n))
+    acc_vals = []
+    for a_v, p_v in zip(akt, pred):
+        if a_v > 0:
+            acc_vals.append(max(0.0, (1.0 - abs(p_v - a_v) / a_v) * 100.0))
+        elif abs(p_v - a_v) < 1e-6:
+            acc_vals.append(100.0)
+    akurasi_m = float(np.mean(acc_vals)) if acc_vals else None
 
-    perbaikan_mae = ((1.0 - mae_m / mae_n) * 100.0) if mae_n > 0 else 0.0
-    perbaikan_rmse = ((1.0 - rmse_m / rmse_n) * 100.0) if rmse_n > 0 else 0.0
     return dict(
         mae_model=mae_m,
         mse_model=mse_m,
         rmse_model=rmse_m,
-        mae_naif=mae_n,
-        mse_naif=mse_n,
-        rmse_naif=rmse_n,
-        perbaikan_mae=perbaikan_mae,
-        perbaikan_rmse=perbaikan_rmse,
+        akurasi_model=akurasi_m,
         n=len(valid),
     )
-
-
-def hitung_mae_perbandingan(df_slice: pd.DataFrame) -> Tuple[Optional[float], Optional[float], Optional[float], int]:
-    """Hitung MAE model, MAE Naif, dan % perbaikan untuk pasangan matang."""
-    m = hitung_metrik_perbandingan(df_slice)
-    return m["mae_model"], m["mae_naif"], m["perbaikan_mae"], int(m["n"])
 
 
 def buat_grafik_utama(
@@ -424,7 +413,7 @@ def buat_grafik_utama(
     df_terbaru: pd.DataFrame,
     rentang: str,
 ) -> go.Figure:
-    """Satu grafik Plotly berisi 3 garis (Aktual, Prediksi 30 mnt, Naif) + proyeksi +30 menit."""
+    """Satu grafik Plotly berisi Aktual, Prediksi 30 Menit, dan proyeksi +30 menit."""
     akt_f = filter_rentang(df_aktual, "waktu", rentang)
     prak_f = filter_rentang(df_prak_30, "waktu_target", rentang)
 
@@ -448,29 +437,8 @@ def buat_grafik_utama(
                 x=prak_f["waktu_target"],
                 y=prak_f["prediksi"],
                 mode="lines",
-                name="Prediksi (dibuat 30 mnt sebelum T)",
+                name="Prediksi Hybrid (30 mnt sebelum T)",
                 line=dict(color="#0d9488", width=2.2),
-            )
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=prak_f["waktu_target"],
-                y=prak_f["naif"],
-                mode="lines",
-                name="Naif (aktual 30 mnt sebelum T)",
-                line=dict(color="#64748b", width=1.8, dash="dot"),
-            )
-        )
-    elif not akt_f.empty and "nh3_mgl" in akt_f.columns:
-        # Fallback visualisasi Naif bila tabel prakiraan belum terisi (30 menit = 6 langkah)
-        naif_s = akt_f["nh3_mgl"].shift(6)
-        fig.add_trace(
-            go.Scatter(
-                x=akt_f["waktu"],
-                y=naif_s,
-                mode="lines",
-                name="Naif (aktual 30 mnt sebelum T)",
-                line=dict(color="#64748b", width=1.8, dash="dot"),
             )
         )
 
@@ -611,14 +579,8 @@ def main() -> None:
 
     c5, c6, c7 = st.columns(3)
     c5.metric("Versi Model Aktif", str(versi_aktif))
-    c6.metric("Mode Prediksi", str(mode_aktif).upper())
+    c6.metric("Mode Prediksi", "HYBRID" if mode_aktif == "model" else "CADANGAN")
     c7.metric("Terakhir Model Dilatih", kapan_dilatih_ringkas)
-
-    if mode_aktif == "naif":
-        st.info(
-            "Mode saat ini adalah **NAIF**: model FEDformer belum mengalahkan metode Naif pada data uji, "
-            "sehingga prakiraan saat ini sama dengan nilai pengukuran terakhir."
-        )
 
     # =================== 2. PANEL PERINGATAN DINI ===================
     st.subheader("Peringatan Dini (Prakiraan 30 Menit)")
@@ -654,8 +616,8 @@ def main() -> None:
     else:
         st.info("Belum ada titik prakiraan terbaru untuk dievaluasi oleh panel peringatan dini.")
 
-    # =================== 3. GRAFIK UTAMA (AKTUAL VS PREDIKSI 30 MENIT VS NAIF) ===================
-    st.subheader("Grafik Utama: Pembanding Aktual vs Prediksi 30 Menit vs Naif")
+    # =================== 3. GRAFIK UTAMA (AKTUAL VS PREDIKSI HYBRID 30 MENIT) ===================
+    st.subheader("Grafik Utama: Pembanding Aktual vs Prediksi Hybrid 30 Menit")
     rentang = st.radio("Rentang Waktu", ["6 jam", "24 jam", "Semua"], index=1, horizontal=True)
 
     df_prak_30 = (
@@ -666,7 +628,7 @@ def main() -> None:
 
     if df_prak_30.empty:
         st.caption(
-            "Garis **Prediksi 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` berjalan memperbarui prakiraan **30 menit ke depan** secara berkala."
+            "Garis **Prediksi Hybrid 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` berjalan memperbarui prakiraan **30 menit ke depan** secara berkala."
         )
 
     fig_utama = buat_grafik_utama(df_aktual, df_prak_30, df_terbaru, rentang)
@@ -678,34 +640,20 @@ def main() -> None:
     m1.metric(
         f"MAE Model ({rentang})",
         f"{met_r['mae_model']:.4f} mg/L" if met_r["mae_model"] is not None else "-",
-        delta=f"Naif: {met_r['mae_naif']:.4f} | n={met_r['n']}" if met_r["mae_naif"] is not None else f"n={met_r['n']}",
+        delta=f"n={met_r['n']} pasang matang",
         delta_color="off",
     )
     m2.metric(
         f"MSE Model ({rentang})",
         f"{met_r['mse_model']:.6f}" if met_r["mse_model"] is not None else "-",
-        delta=f"Naif: {met_r['mse_naif']:.6f}" if met_r["mse_naif"] is not None else None,
-        delta_color="off",
     )
     m3.metric(
         f"RMSE Model ({rentang})",
         f"{met_r['rmse_model']:.4f} mg/L" if met_r["rmse_model"] is not None else "-",
-        delta=f"Naif: {met_r['rmse_naif']:.4f}" if met_r["rmse_naif"] is not None else None,
-        delta_color="off",
     )
     m4.metric(
-        "Perbaikan vs Naif",
-        f"{met_r['perbaikan_mae']:+.1f}% MAE" if met_r["perbaikan_mae"] is not None else "-",
-        delta=(
-            f"{met_r['perbaikan_rmse']:+.1f}% RMSE"
-            if met_r["perbaikan_rmse"] is not None
-            else None
-        ),
-        delta_color=(
-            "normal"
-            if (met_r["perbaikan_mae"] is not None and met_r["perbaikan_mae"] > 0)
-            else ("inverse" if met_r["perbaikan_mae"] is not None else "off")
-        ),
+        f"Akurasi Rata-rata ({rentang})",
+        f"{met_r['akurasi_model']:.2f}%" if met_r["akurasi_model"] is not None else "-",
     )
 
     # =================== TABEL AKTUAL VS HYBRID & AKURASI ===================
@@ -833,38 +781,30 @@ def main() -> None:
     p1.metric(
         "MAE 6 Jam",
         f"{met6['mae_model']:.4f}" if met6["mae_model"] is not None else "-",
-        delta=f"Naif: {met6['mae_naif']:.4f}" if met6["mae_naif"] is not None else f"n={met6['n']}",
+        delta=f"n={met6['n']}",
         delta_color="off",
     )
     p2.metric(
         "MSE 6 Jam",
         f"{met6['mse_model']:.6f}" if met6["mse_model"] is not None else "-",
-        delta=f"Naif: {met6['mse_naif']:.6f}" if met6["mse_naif"] is not None else None,
-        delta_color="off",
     )
     p3.metric(
         "RMSE 6 Jam",
         f"{met6['rmse_model']:.4f}" if met6["rmse_model"] is not None else "-",
-        delta=f"Naif: {met6['rmse_naif']:.4f}" if met6["rmse_naif"] is not None else None,
-        delta_color="off",
     )
     p4.metric(
         "MAE 24 Jam",
         f"{met24['mae_model']:.4f}" if met24["mae_model"] is not None else "-",
-        delta=f"Naif: {met24['mae_naif']:.4f}" if met24["mae_naif"] is not None else f"n={met24['n']}",
+        delta=f"n={met24['n']}",
         delta_color="off",
     )
     p5.metric(
         "MSE 24 Jam",
         f"{met24['mse_model']:.6f}" if met24["mse_model"] is not None else "-",
-        delta=f"Naif: {met24['mse_naif']:.6f}" if met24["mse_naif"] is not None else None,
-        delta_color="off",
     )
     p6.metric(
         "RMSE 24 Jam",
         f"{met24['rmse_model']:.4f}" if met24["rmse_model"] is not None else "-",
-        delta=f"Naif: {met24['rmse_naif']:.4f}" if met24["rmse_naif"] is not None else None,
-        delta_color="off",
     )
 
     ringkasan_metrik = []
@@ -874,30 +814,15 @@ def main() -> None:
                 "Jendela Waktu": label_jendela,
                 "Pasangan (n)": m_item["n"],
                 "MAE Model (mg/L)": f"{m_item['mae_model']:.4f}" if m_item["mae_model"] is not None else "-",
-                "MAE Naif (mg/L)": f"{m_item['mae_naif']:.4f}" if m_item["mae_naif"] is not None else "-",
                 "MSE Model": f"{m_item['mse_model']:.6f}" if m_item["mse_model"] is not None else "-",
-                "MSE Naif": f"{m_item['mse_naif']:.6f}" if m_item["mse_naif"] is not None else "-",
                 "RMSE Model (mg/L)": f"{m_item['rmse_model']:.4f}" if m_item["rmse_model"] is not None else "-",
-                "RMSE Naif (mg/L)": f"{m_item['rmse_naif']:.4f}" if m_item["rmse_naif"] is not None else "-",
+                "Akurasi Rata-rata (%)": f"{m_item['akurasi_model']:.2f}%" if m_item["akurasi_model"] is not None else "-",
             }
         )
     st.dataframe(pd.DataFrame(ringkasan_metrik), use_container_width=True, hide_index=True)
 
-    mae6_m, mae6_n = met6["mae_model"], met6["mae_naif"]
-    mae24_m, mae24_n = met24["mae_model"], met24["mae_naif"]
-    if mae6_m is not None and mae6_n is not None and mae6_m > mae6_n:
-        st.warning(
-            f"Perhatian: Pada 6 jam terakhir (horizon 30 menit), MAE Model ({mae6_m:.4f} mg/L) "
-            f"lebih buruk dari Naif ({mae6_n:.4f} mg/L). Loop prediksi dapat memicu training ulang otomatis."
-        )
-    if mae24_m is not None and mae24_n is not None and mae24_m > mae24_n:
-        st.warning(
-            f"Pada 24 jam terakhir (horizon 30 menit), MAE Model ({mae24_m:.4f} mg/L) "
-            f"juga masih di bawah performa Naif ({mae24_n:.4f} mg/L)."
-        )
-
-    if not df_prak_30.empty and {"galat_model", "galat_naif", "waktu_target"}.issubset(df_prak_30.columns):
-        galat_df = filter_rentang(df_prak_30.dropna(subset=["galat_model", "galat_naif"]), "waktu_target", rentang)
+    if not df_prak_30.empty and {"galat_model", "waktu_target"}.issubset(df_prak_30.columns):
+        galat_df = filter_rentang(df_prak_30.dropna(subset=["galat_model"]), "waktu_target", rentang)
     else:
         galat_df = pd.DataFrame()
     if not galat_df.empty:
@@ -909,15 +834,6 @@ def main() -> None:
                 mode="lines",
                 name="Galat Model |Prediksi - Aktual|",
                 line=dict(color="#0d9488", width=2),
-            )
-        )
-        fig_err.add_trace(
-            go.Scatter(
-                x=galat_df["waktu_target"],
-                y=galat_df["galat_naif"],
-                mode="lines",
-                name="Galat Naif |Naif - Aktual|",
-                line=dict(color="#64748b", width=1.6, dash="dot"),
             )
         )
         fig_err.update_layout(
@@ -965,11 +881,10 @@ def main() -> None:
     with col_m2:
         st.markdown("**Rapor Uji Terakhir (`rapor_terakhir.json`)**")
         if rapor:
-            r1, r2, r3 = st.columns(3)
-            r1.metric("Naif (Uji)", f"{(rapor.get('mae_naif') or 0):.4f}")
-            r2.metric("Model Mentah", f"{(rapor.get('mae_model_mentah') or 0):.4f}")
-            label_hybrid = "Hybrid" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
-            r3.metric(label_hybrid, f"{(rapor.get('mae_model_alpha') or 0):.4f}")
+            r1, r2 = st.columns(2)
+            r1.metric("Model Mentah (Uji)", f"{(rapor.get('mae_model_mentah') or 0):.4f}")
+            label_hybrid = "Hybrid (Uji)" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
+            r2.metric(label_hybrid, f"{(rapor.get('mae_model_alpha') or 0):.4f}")
             if rapor.get("model_names"):
                 st.write(f"**Model:** `{' + '.join(rapor.get('model_names', []))}`")
             if isinstance(rapor.get("bobot_rata"), dict):

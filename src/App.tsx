@@ -159,7 +159,6 @@ interface TelemetryChartProps {
   unit: string;
   actualSeries: { ts: number; val: number | null }[];
   predSeries?: { ts: number; val: number }[];
-  naifSeries?: { ts: number; val: number }[];
   futureSeries?: { ts: number; val: number }[];
   thresholds?: { value: number; label: string; color: string }[];
   accentColor: string;
@@ -171,7 +170,6 @@ function TelemetryChart({
   unit,
   actualSeries,
   predSeries = [],
-  naifSeries = [],
   futureSeries = [],
   thresholds = [],
   accentColor,
@@ -194,7 +192,6 @@ function TelemetryChart({
   const allVals = [
     ...validActual.map((p) => p.val),
     ...predSeries.map((p) => p.val),
-    ...naifSeries.map((p) => p.val),
     ...futureSeries.map((p) => p.val),
     ...thresholds.map((t) => t.value),
   ];
@@ -243,7 +240,6 @@ function TelemetryChart({
 
   const hoverActual = hoverTs !== null ? findNearest(validActual, hoverTs) : null;
   const hoverPred = hoverTs !== null ? findNearest(predSeries, hoverTs) : null;
-  const hoverNaif = hoverTs !== null ? findNearest(naifSeries, hoverTs) : null;
 
   return (
     <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-5">
@@ -256,11 +252,7 @@ function TelemetryChart({
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-teal-400 inline-block" />
-            Prediksi Model
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-3 h-0.5 border-t border-dashed border-slate-400 inline-block" />
-            Naif
+            Prediksi Hybrid
           </span>
           {futureSeries.length > 0 && (
             <span className="inline-flex items-center gap-1.5">
@@ -327,15 +319,6 @@ function TelemetryChart({
             </g>
           ))}
 
-          {naifSeries.length > 1 && (
-            <path
-              d={buildPath(naifSeries)}
-              fill="none"
-              stroke="#94a3b8"
-              strokeWidth="1.6"
-              strokeDasharray="3 3"
-            />
-          )}
           {predSeries.length > 1 && (
             <path d={buildPath(predSeries)} fill="none" stroke="#2dd4bf" strokeWidth="2.1" />
           )}
@@ -402,7 +385,6 @@ function TelemetryChart({
             <span>Waktu: {formatAxis((hoverActual || hoverPred)!.ts)}</span>
             {hoverActual && <span>Aktual: {hoverActual.val.toFixed(4)} {unit}</span>}
             {hoverPred && <span>Prediksi: {hoverPred.val.toFixed(4)} {unit}</span>}
-            {hoverNaif && <span>Naif: {hoverNaif.val.toFixed(4)} {unit}</span>}
           </div>
         )}
       </div>
@@ -604,26 +586,23 @@ export default function App() {
       }, 0) / n;
     const rmseModel = Math.sqrt(mseModel);
 
-    const maeNaif =
-      matured.reduce((acc, r) => acc + Math.abs(r.naif - (r.aktual ?? 0)), 0) / n;
-    const mseNaif =
-      matured.reduce((acc, r) => {
-        const d = r.naif - (r.aktual ?? 0);
-        return acc + d * d;
-      }, 0) / n;
-    const rmseNaif = Math.sqrt(mseNaif);
+    const accVals: number[] = [];
+    for (const r of matured) {
+      const a = r.aktual ?? 0;
+      if (a > 0) {
+        accVals.push(Math.max(0, (1 - Math.abs(r.prediksi - a) / a) * 100));
+      } else if (Math.abs(r.prediksi - a) < 1e-6) {
+        accVals.push(100);
+      }
+    }
+    const avgAccuracy =
+      accVals.length > 0 ? accVals.reduce((s, v) => s + v, 0) / accVals.length : null;
 
-    const impMae = maeNaif > 0 ? (1 - maeModel / maeNaif) * 100 : 0;
-    const impRmse = rmseNaif > 0 ? (1 - rmseModel / rmseNaif) * 100 : 0;
     return {
       maeModel,
       mseModel,
       rmseModel,
-      maeNaif,
-      mseNaif,
-      rmseNaif,
-      impMae,
-      impRmse,
+      avgAccuracy,
       n,
     };
   }, [filteredPred]);
@@ -900,7 +879,7 @@ export default function App() {
               <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Model / Mode</div>
                 <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                  {versiModel} · {modePrediksi.toUpperCase()}
+                  {versiModel} · {modePrediksi === 'model' ? 'HYBRID' : modePrediksi === 'naif' ? 'CADANGAN' : modePrediksi.toUpperCase()}
                 </div>
                 <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                   {predRows.length === 0 ? 'Menunggu predict_loop.py' : `${predRows.length} titik prakiraan`}
@@ -965,16 +944,13 @@ export default function App() {
                       {evalStats && <span className="text-xs font-normal text-slate-400 ml-1">mg/L</span>}
                     </div>
                     <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
-                      Naif: {evalStats ? evalStats.maeNaif.toFixed(4) : '-'}
+                      {evalStats ? `n=${evalStats.n} pasang` : '-'}
                     </div>
                   </div>
                   <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
                     <div className="text-xs text-slate-500 dark:text-slate-400">MSE Model (30m)</div>
                     <div className="mt-1 text-xl font-mono tabular-nums font-bold text-slate-900 dark:text-white">
                       {evalStats ? evalStats.mseModel.toFixed(6) : '-'}
-                    </div>
-                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
-                      Naif: {evalStats ? evalStats.mseNaif.toFixed(6) : '-'}
                     </div>
                   </div>
                   <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
@@ -983,37 +959,24 @@ export default function App() {
                       {evalStats ? evalStats.rmseModel.toFixed(4) : '-'}
                       {evalStats && <span className="text-xs font-normal text-slate-400 ml-1">mg/L</span>}
                     </div>
-                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
-                      Naif: {evalStats ? evalStats.rmseNaif.toFixed(4) : '-'}
-                    </div>
                   </div>
                   <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">Perbaikan vs Naif</div>
-                    <div
-                      className={`mt-1 text-xl font-mono tabular-nums font-bold ${
-                        evalStats
-                          ? evalStats.impMae >= 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-900 dark:text-white'
-                      }`}
-                    >
-                      {evalStats ? `${evalStats.impMae >= 0 ? '+' : ''}${evalStats.impMae.toFixed(1)}%` : '-'}
-                    </div>
-                    <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
-                      RMSE: {evalStats ? `${evalStats.impRmse >= 0 ? '+' : ''}${evalStats.impRmse.toFixed(1)}%` : '-'}
+                    <div className="text-xs text-slate-500 dark:text-slate-400">Akurasi Rata-rata (30m)</div>
+                    <div className="mt-1 text-xl font-mono tabular-nums font-bold text-cyan-600 dark:text-cyan-400">
+                      {evalStats?.avgAccuracy !== null && evalStats?.avgAccuracy !== undefined
+                        ? `${evalStats.avgAccuracy.toFixed(2)}%`
+                        : '-'}
                     </div>
                   </div>
                 </div>
 
                 <TelemetryChart
-                  title="Grafik Pembanding NH3 — Aktual vs Prediksi 30 Menit vs Naif"
+                  title="Grafik Pembanding NH3 — Aktual vs Prediksi Hybrid 30 Menit"
                   unit="mg/L"
                   accentColor="#06b6d4"
                   isDark={isDark}
                   actualSeries={filteredSensor.map((r) => ({ ts: r.ts, val: r.nh3 }))}
                   predSeries={filteredPred.map((r) => ({ ts: r.targetTs, val: r.prediksi }))}
-                  naifSeries={filteredPred.map((r) => ({ ts: r.targetTs, val: r.naif }))}
                   futureSeries={
                     futureRows.filter((r) => r.menitKeDepan === 30).length > 0 && latestValid && latestValid.nh3 !== null
                       ? [

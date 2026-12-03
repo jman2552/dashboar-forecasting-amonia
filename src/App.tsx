@@ -14,8 +14,8 @@ import simulasiPy from '../simulasi.py?raw';
 import streamlitConfigToml from '../.streamlit/config.toml?raw';
 
 const FIREBASE_BASE = 'https://amonia-projet-ta-default-rtdb.asia-southeast1.firebasedatabase.app';
-const BATAS_WASPADA = 0.8;
-const BATAS_BAHAYA = 2.0;
+const BATAS_WASPADA = 0.05;
+const BATAS_BAHAYA = 0.2;
 
 type TabKey = 'pantau' | 'berkas' | 'panduan';
 type RangeKey = '6h' | '24h' | 'all';
@@ -149,9 +149,9 @@ function parseCsvText(text: string): SensorRow[] {
 
 function zonaText(nh3: number | null): { label: string; colorClass: string } {
   if (nh3 === null) return { label: 'Tidak ada data', colorClass: 'text-slate-500 dark:text-slate-400' };
-  if (nh3 >= BATAS_BAHAYA) return { label: 'Bahaya (>= 2.0 mg/L)', colorClass: 'text-rose-600 dark:text-rose-400' };
-  if (nh3 >= BATAS_WASPADA) return { label: 'Waspada (>= 0.8 mg/L)', colorClass: 'text-amber-600 dark:text-amber-400' };
-  return { label: 'Aman (< 0.8 mg/L)', colorClass: 'text-emerald-600 dark:text-emerald-400' };
+  if (nh3 >= BATAS_BAHAYA) return { label: 'Bahaya (>= 0.20 mg/L)', colorClass: 'text-rose-600 dark:text-rose-400' };
+  if (nh3 >= BATAS_WASPADA) return { label: 'Waspada (>= 0.05 mg/L)', colorClass: 'text-amber-600 dark:text-amber-400' };
+  return { label: 'Aman (< 0.05 mg/L)', colorClass: 'text-emerald-600 dark:text-emerald-400' };
 }
 
 interface TelemetryChartProps {
@@ -993,8 +993,8 @@ export default function App() {
                       : []
                   }
                   thresholds={[
-                    { value: BATAS_WASPADA, label: `Waspada (${BATAS_WASPADA})`, color: '#f59e0b' },
-                    { value: BATAS_BAHAYA, label: `Bahaya (${BATAS_BAHAYA})`, color: '#ef4444' },
+                    { value: BATAS_WASPADA, label: `Waspada (${BATAS_WASPADA.toFixed(2)})`, color: '#f59e0b' },
+                    { value: BATAS_BAHAYA, label: `Bahaya (${BATAS_BAHAYA.toFixed(2)})`, color: '#ef4444' },
                   ]}
                 />
 

@@ -6,7 +6,7 @@ Sistem pemantauan dan prakiraan konsentrasi amonia (`nh3_mgl`) 30 menit ke depan
 
 ## 1. Struktur Komponen Utama
 
-- `config.py` — Konfigurasi terpusat (ambang `BATAS_WASPADA = 0.8`, `BATAS_BAHAYA = 2.0`, path SQLite, Firebase RTDB, serta pembacaan `.env`).
+- `config.py` — Konfigurasi terpusat (ambang `BATAS_WASPADA = 0.05`, `BATAS_BAHAYA = 0.20`, path SQLite, Firebase RTDB, serta pembacaan `.env`).
 - `latih_terus.py` — Proses training FEDformer berkelanjutan, evaluasi validasi/uji adil terhadap Naif dan model aktif, serta penulisan artefak ke `artifacts/`.
 - `predict_loop.py` — Loop inferensi setiap 5 menit (+45 detik setelah kelipatan 5 menit) yang menyimpan prakiraan, aktual 14 hari terakhir, pengisian galat tertunda, cek MAE bergulir 6 jam, dan detak jantung proses ke `riwayat.db`.
 - `dashboard.py` — Dasbor Streamlit + Plotly berbahasa Indonesia, auto-refresh tiap 1 menit, nyaman dibuka di HP.
@@ -90,7 +90,7 @@ Skrip ini akan membuka tiga jendela terpisah di environment `fedformer`:
 
 ## 5. Cara Membaca Dasbor
 
-- **Kartu Ringkas (Atas)**: Menampilkan NH3 terakhir, status zona (`Aman` `< 0.8 mg/L`, `Waspada` `0.8–2.0 mg/L`, `Bahaya` `>= 2.0 mg/L`), waktu data terakhir, status loop (`Loop hidup`, `Menunggu data`, `Data basi`, `Error`), versi model aktif, mode (`MODEL` atau `NAIF`), dan waktu training terakhir.
+- **Kartu Ringkas (Atas)**: Menampilkan NH3 terakhir, status zona (`Aman` `< 0.05 mg/L`, `Waspada` `0.05–0.20 mg/L`, `Bahaya` `>= 0.20 mg/L`), waktu data terakhir, status loop (`Loop hidup`, `Menunggu data`, `Data basi`, `Error`), versi model aktif, mode (`MODEL` atau `NAIF`), dan waktu training terakhir.
 - **Grafik Utama (3 Garis + Proyeksi)**:
   - **Aktual (T)**: Nilai sensor sebenarnya pada waktu `T`.
   - **Prediksi**: Prakiraan yang dibuat `H` menit sebelum `T` (bawaan `H = 30` menit).

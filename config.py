@@ -80,9 +80,9 @@ SYNC_PREDIKSI_KE_FIREBASE = os.environ.get("SYNC_PREDIKSI_KE_FIREBASE", "1").str
     "no",
 )
 
-# --- Ambang Kualitas Air NH3 (mg/L) - perkiraan awal, sesuaikan dengan kalibrasi kolam ---
-BATAS_WASPADA = float(os.environ.get("BATAS_WASPADA", "0.8"))
-BATAS_BAHAYA = float(os.environ.get("BATAS_BAHAYA", "2.0"))
+# --- Ambang Kualitas Air NH3 (mg/L) - standar budidaya ikan nila ---
+BATAS_WASPADA = float(os.environ.get("BATAS_WASPADA", "0.05"))
+BATAS_BAHAYA = float(os.environ.get("BATAS_BAHAYA", "0.20"))
 
 # --- Parameter Loop Prediksi ---
 INTERVAL_MENIT = 5

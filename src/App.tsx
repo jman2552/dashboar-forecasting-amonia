@@ -579,30 +579,30 @@ export default function App() {
     const n = matured.length;
     const maeModel =
       matured.reduce((acc, r) => acc + Math.abs(r.prediksi - (r.aktual ?? 0)), 0) / n;
-    const mseModel =
-      matured.reduce((acc, r) => {
-        const d = r.prediksi - (r.aktual ?? 0);
-        return acc + d * d;
-      }, 0) / n;
+    const ssRes = matured.reduce((acc, r) => {
+      const d = r.prediksi - (r.aktual ?? 0);
+      return acc + d * d;
+    }, 0);
+    const mseModel = ssRes / n;
     const rmseModel = Math.sqrt(mseModel);
 
-    const accVals: number[] = [];
-    for (const r of matured) {
-      const a = r.aktual ?? 0;
-      if (a > 0) {
-        accVals.push(Math.max(0, (1 - Math.abs(r.prediksi - a) / a) * 100));
-      } else if (Math.abs(r.prediksi - a) < 1e-6) {
-        accVals.push(100);
+    let r2Model: number | null = null;
+    if (n >= 2) {
+      const meanAkt = matured.reduce((acc, r) => acc + (r.aktual ?? 0), 0) / n;
+      const ssTot = matured.reduce((acc, r) => {
+        const d = (r.aktual ?? 0) - meanAkt;
+        return acc + d * d;
+      }, 0);
+      if (ssTot > 1e-12) {
+        r2Model = 1 - ssRes / ssTot;
       }
     }
-    const avgAccuracy =
-      accVals.length > 0 ? accVals.reduce((s, v) => s + v, 0) / accVals.length : null;
 
     return {
       maeModel,
       mseModel,
       rmseModel,
-      avgAccuracy,
+      r2Model,
       n,
     };
   }, [filteredPred]);
@@ -931,7 +931,7 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      Pembanding Prediksi 30 menit &amp; metrik MAE / MSE / RMSE akan muncul setelah <span className="font-mono">predict_loop.py</span> sinkron ke <span className="font-mono">/prediksi_live</span>.
+                      Pembanding Prediksi 30 menit &amp; metrik MAE / MSE / RMSE / R² akan muncul setelah <span className="font-mono">predict_loop.py</span> sinkron ke <span className="font-mono">/prediksi_live</span>.
                     </div>
                   )}
                 </div>
@@ -961,12 +961,17 @@ export default function App() {
                     </div>
                   </div>
                   <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
-                    <div className="text-xs text-slate-500 dark:text-slate-400">Akurasi Rata-rata (30m)</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">R² (30m)</div>
                     <div className="mt-1 text-xl font-mono tabular-nums font-bold text-cyan-600 dark:text-cyan-400">
-                      {evalStats?.avgAccuracy !== null && evalStats?.avgAccuracy !== undefined
-                        ? `${evalStats.avgAccuracy.toFixed(2)}%`
+                      {evalStats?.r2Model !== null && evalStats?.r2Model !== undefined
+                        ? evalStats.r2Model.toFixed(4)
                         : '-'}
                     </div>
+                    {evalStats && evalStats.r2Model === null && (
+                      <div className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
+                        {evalStats.n < 2 ? 'butuh n >= 2' : 'aktual konstan'}
+                      </div>
+                    )}
                   </div>
                 </div>
 

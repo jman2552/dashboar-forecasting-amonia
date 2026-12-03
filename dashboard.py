@@ -368,12 +368,12 @@ def filter_rentang(df: pd.DataFrame, col_waktu: str, rentang: str) -> pd.DataFra
 
 
 def hitung_metrik_perbandingan(df_slice: pd.DataFrame) -> Dict[str, Any]:
-    """Hitung MAE, MSE, RMSE, dan rata-rata akurasi model untuk pasangan matang."""
+    """Hitung MAE, MSE, RMSE, dan R² model untuk pasangan matang."""
     kosong: Dict[str, Any] = dict(
         mae_model=None,
         mse_model=None,
         rmse_model=None,
-        akurasi_model=None,
+        r2_model=None,
         n=0,
     )
     if df_slice.empty or not {"aktual", "prediksi"}.issubset(df_slice.columns):
@@ -382,27 +382,26 @@ def hitung_metrik_perbandingan(df_slice: pd.DataFrame) -> Dict[str, Any]:
     if valid.empty:
         return kosong
 
-    akt = valid["aktual"].astype(float)
-    pred = valid["prediksi"].astype(float)
+    akt = valid["aktual"].astype(float).to_numpy()
+    pred = valid["prediksi"].astype(float).to_numpy()
     err_m = pred - akt
 
     mae_m = float(np.abs(err_m).mean())
-    mse_m = float(np.mean(err_m ** 2))
+    ss_res = float(np.sum(err_m ** 2))
+    mse_m = ss_res / len(valid)
     rmse_m = float(np.sqrt(mse_m))
 
-    acc_vals = []
-    for a_v, p_v in zip(akt, pred):
-        if a_v > 0:
-            acc_vals.append(max(0.0, (1.0 - abs(p_v - a_v) / a_v) * 100.0))
-        elif abs(p_v - a_v) < 1e-6:
-            acc_vals.append(100.0)
-    akurasi_m = float(np.mean(acc_vals)) if acc_vals else None
+    r2_m: Optional[float] = None
+    if len(valid) >= 2:
+        ss_tot = float(np.sum((akt - np.mean(akt)) ** 2))
+        if ss_tot > 1e-12:
+            r2_m = float(1.0 - ss_res / ss_tot)
 
     return dict(
         mae_model=mae_m,
         mse_model=mse_m,
         rmse_model=rmse_m,
-        akurasi_model=akurasi_m,
+        r2_model=r2_m,
         n=len(valid),
     )
 
@@ -651,9 +650,15 @@ def main() -> None:
         f"RMSE Model ({rentang})",
         f"{met_r['rmse_model']:.4f} mg/L" if met_r["rmse_model"] is not None else "-",
     )
+    r2_val = met_r["r2_model"]
+    r2_delta = None
+    if r2_val is None and met_r["n"] > 0:
+        r2_delta = "butuh n >= 2" if met_r["n"] < 2 else "aktual konstan"
     m4.metric(
-        f"Akurasi Rata-rata ({rentang})",
-        f"{met_r['akurasi_model']:.2f}%" if met_r["akurasi_model"] is not None else "-",
+        f"R² ({rentang})",
+        f"{r2_val:.4f}" if r2_val is not None else "-",
+        delta=r2_delta,
+        delta_color="off",
     )
 
     # =================== TABEL AKTUAL VS HYBRID & AKURASI ===================
@@ -772,12 +777,12 @@ def main() -> None:
         st.info("Belum ada data riwayat sensor.")
 
     # =================== 4. PANEL PERFORMA LIVE ===================
-    st.subheader("Performa Live (Evaluasi Jujur 30 Menit: MAE, MSE, RMSE)")
+    st.subheader("Performa Live (Evaluasi Jujur 30 Menit: MAE, MSE, RMSE, R²)")
     met6 = hitung_metrik_perbandingan(filter_rentang(df_prak_30, "waktu_target", "6 jam"))
     met24 = hitung_metrik_perbandingan(filter_rentang(df_prak_30, "waktu_target", "24 jam"))
     met_all = hitung_metrik_perbandingan(df_prak_30)
 
-    p1, p2, p3, p4, p5, p6 = st.columns(6)
+    p1, p2, p3, p4 = st.columns(4)
     p1.metric(
         "MAE 6 Jam",
         f"{met6['mae_model']:.4f}" if met6["mae_model"] is not None else "-",
@@ -793,18 +798,28 @@ def main() -> None:
         f"{met6['rmse_model']:.4f}" if met6["rmse_model"] is not None else "-",
     )
     p4.metric(
+        "R² 6 Jam",
+        f"{met6['r2_model']:.4f}" if met6["r2_model"] is not None else "-",
+    )
+
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric(
         "MAE 24 Jam",
         f"{met24['mae_model']:.4f}" if met24["mae_model"] is not None else "-",
         delta=f"n={met24['n']}",
         delta_color="off",
     )
-    p5.metric(
+    q2.metric(
         "MSE 24 Jam",
         f"{met24['mse_model']:.6f}" if met24["mse_model"] is not None else "-",
     )
-    p6.metric(
+    q3.metric(
         "RMSE 24 Jam",
         f"{met24['rmse_model']:.4f}" if met24["rmse_model"] is not None else "-",
+    )
+    q4.metric(
+        "R² 24 Jam",
+        f"{met24['r2_model']:.4f}" if met24["r2_model"] is not None else "-",
     )
 
     ringkasan_metrik = []
@@ -816,7 +831,7 @@ def main() -> None:
                 "MAE Model (mg/L)": f"{m_item['mae_model']:.4f}" if m_item["mae_model"] is not None else "-",
                 "MSE Model": f"{m_item['mse_model']:.6f}" if m_item["mse_model"] is not None else "-",
                 "RMSE Model (mg/L)": f"{m_item['rmse_model']:.4f}" if m_item["rmse_model"] is not None else "-",
-                "Akurasi Rata-rata (%)": f"{m_item['akurasi_model']:.2f}%" if m_item["akurasi_model"] is not None else "-",
+                "R²": f"{m_item['r2_model']:.4f}" if m_item["r2_model"] is not None else "-",
             }
         )
     st.dataframe(pd.DataFrame(ringkasan_metrik), use_container_width=True, hide_index=True)
@@ -865,8 +880,9 @@ def main() -> None:
             )
             st.progress(min(1.0, ep / ep_tot))
         else:
+            pesan_tr = str(st_train.get("pesan", "-") or "-").replace("dari Naif dan ", "").replace("Naif", "batas dasar").replace("naif", "batas dasar")
             st.caption(
-                f"Status training terakhir: **{state_tr}** | Pesan: {st_train.get('pesan', '-')} | "
+                f"Status training terakhir: **{state_tr}** | Pesan: {pesan_tr} | "
                 f"Diperbarui: {st_train.get('diperbarui', '-')}"
             )
 
@@ -874,7 +890,12 @@ def main() -> None:
     with col_m1:
         st.markdown("**Model Aktif (`aktif.json`)**")
         if aktif:
-            st.json(aktif)
+            aktif_bersih = dict(aktif)
+            if aktif_bersih.get("mode") == "naif":
+                aktif_bersih["mode"] = "cadangan"
+            elif aktif_bersih.get("mode") == "model":
+                aktif_bersih["mode"] = "hybrid"
+            st.json(aktif_bersih)
         else:
             st.info("Belum ada `aktif.json`.")
 
@@ -890,22 +911,49 @@ def main() -> None:
             if isinstance(rapor.get("bobot_rata"), dict):
                 bobot_str = ", ".join(f"{k}: {v:.2f}" for k, v in rapor["bobot_rata"].items())
                 st.write(f"**Bobot Rata-Rata:** {bobot_str}")
-            st.write(f"**Keputusan:** `{rapor.get('keputusan', '-')}` (mode: `{rapor.get('mode', '-')}`)")
-            st.write(f"**Alasan:** {rapor.get('alasan_keputusan', '-')}")
+            mode_rapor = "hybrid" if rapor.get("mode") == "model" else ("cadangan" if rapor.get("mode") == "naif" else rapor.get("mode", "-"))
+            alasan_rapor = str(rapor.get("alasan_keputusan", "-") or "-")
+            alasan_rapor = alasan_rapor.replace("dari Naif dan ", "").replace("Naif", "batas dasar").replace("naif", "batas dasar")
+            st.write(f"**Keputusan:** `{rapor.get('keputusan', '-')}` (mode: `{mode_rapor}`)")
+            st.write(f"**Alasan:** {alasan_rapor}")
+            rapor_bersih = {
+                k: v for k, v in rapor.items()
+                if k not in ("mae_naif", "perbaikan_vs_naif_persen")
+            }
+            if isinstance(rapor_bersih.get("alasan_keputusan"), str):
+                rapor_bersih["alasan_keputusan"] = alasan_rapor
+            if rapor_bersih.get("mode") == "naif":
+                rapor_bersih["mode"] = "cadangan"
             with st.expander("Lihat JSON Rapor Lengkap"):
-                st.json(rapor)
+                st.json(rapor_bersih)
         else:
             st.info("Belum ada `rapor_terakhir.json`.")
 
     riw_tr = data.get("riwayat_training")
     if riw_tr is not None and not riw_tr.empty:
         st.markdown("**Riwayat Training (`riwayat_training.csv`)**")
-        st.dataframe(riw_tr.iloc[::-1].reset_index(drop=True), use_container_width=True)
+        riw_tampil = riw_tr.iloc[::-1].reset_index(drop=True).drop(
+            columns=["mae_naif", "perbaikan_vs_naif_persen"], errors="ignore"
+        )
+        if "alasan_keputusan" in riw_tampil.columns:
+            riw_tampil["alasan_keputusan"] = (
+                riw_tampil["alasan_keputusan"]
+                .astype(str)
+                .str.replace("dari Naif dan ", "", regex=False)
+                .str.replace("Naif", "batas dasar", regex=False)
+                .str.replace("naif", "batas dasar", regex=False)
+            )
+        st.dataframe(riw_tampil, use_container_width=True)
 
     rap_eval = data.get("rapor_evaluasi")
     if rap_eval is not None and not rap_eval.empty:
         st.markdown("**Rapor Evaluasi Bergulir (`rapor_evaluasi.csv`)**")
-        st.dataframe(rap_eval, use_container_width=True)
+        rap_tampil = (
+            rap_eval[~rap_eval["model"].astype(str).str.contains("naif", case=False, na=False)]
+            if "model" in rap_eval.columns
+            else rap_eval
+        )
+        st.dataframe(rap_tampil, use_container_width=True)
 
     # =================== 6. KONTROL & UNDUH RIWAYAT ===================
     st.subheader("Kontrol Sistem & Data")
@@ -995,7 +1043,13 @@ def main() -> None:
 
     st.subheader("Riwayat Prakiraan (30 Menit)")
     if not df_prak_30.empty:
-        tampil_prak = df_prak_30.sort_values("waktu_target", ascending=False).reset_index(drop=True)
+        tampil_prak = (
+            df_prak_30.drop(columns=["naif", "galat_naif"], errors="ignore")
+            .sort_values("waktu_target", ascending=False)
+            .reset_index(drop=True)
+        )
+        if "mode" in tampil_prak.columns:
+            tampil_prak["mode"] = tampil_prak["mode"].replace({"model": "hybrid", "naif": "cadangan"})
         st.dataframe(tampil_prak.head(300), use_container_width=True)
         csv_bytes = tampil_prak.to_csv(index=False).encode("utf-8")
         st.download_button(

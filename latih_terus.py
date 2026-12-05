@@ -165,6 +165,7 @@ PATH_UJI_HORIZON_CSV = os.path.join(ARTIFACT_DIR, "tabel_metrik_horizon_uji.csv"
 PATH_UJI_PREDIKSI_CSV = os.path.join(ARTIFACT_DIR, "hasil_uji_prediksi.csv")
 PATH_UJI_PNG = os.path.join(ARTIFACT_DIR, "hasil_uji_prediksi_vs_aktual.png")
 PATH_UJI_BASELINE_PNG = os.path.join(ARTIFACT_DIR, "perbandingan_baseline_uji.png")
+PATH_UJI_FED_HYB_PNG = os.path.join(ARTIFACT_DIR, "perbandingan_fedformer_vs_hybrid.png")
 FILE_PICU = os.path.join(ARTIFACT_DIR, "picu_latih.flag")
 FILE_GANTI_AIR = os.path.join(ARTIFACT_DIR, "ganti_air.txt")
 KOLOM_RIWAYAT = ["waktu", "alasan_latih", "keputusan", "alasan_keputusan", "versi_baru", "versi_aktif", "tier",
@@ -924,7 +925,65 @@ def simpan_hasil_uji(data, uji, t_mgl, model_preds, names, mae_n):
         fig_b.tight_layout()
         fig_b.savefig(PATH_UJI_BASELINE_PNG, dpi=180, facecolor="white")
         plt.close(fig_b)
-        log(f"Hasil uji & grafik disimpan: {PATH_UJI_METRIK_CSV}, {PATH_UJI_PNG}, {PATH_UJI_BASELINE_PNG}")
+
+        # Gambar 3: Perbandingan khusus FEDformer vs Hybrid (FEDformer + DLinear)
+        if "FEDformer" in pred_map and "Hybrid" in pred_map:
+            m_fed_30 = _hitung_metrik_lengkap(pred_map["FEDformer"][:, -1], t_mgl[:, -1], mae_naif_ref=None)
+            m_fed_all = _hitung_metrik_lengkap(pred_map["FEDformer"], t_mgl, mae_naif_ref=None)
+            m_hyb_all = _hitung_metrik_lengkap(pred_map["Hybrid"], t_mgl, mae_naif_ref=None)
+
+            fig_fh, (fx1, fx2) = plt.subplots(
+                2, 1, figsize=(11.5, 7.2), gridspec_kw={"height_ratios": [2.0, 1.1]}
+            )
+            fx1.plot(ts_target, df_seri["aktual_mgl"], color="#0f172a", linewidth=2.1, label="Aktual (mg/L)")
+            fx1.plot(
+                ts_target,
+                df_seri["FEDformer_mgl"],
+                color="#2563eb",
+                linewidth=1.7,
+                linestyle="--",
+                label=f"FEDformer (MAE +30m={m_fed_30['mae']:.4f})",
+            )
+            fx1.plot(
+                ts_target,
+                df_seri["hybrid_mgl"],
+                color="#0d9488",
+                linewidth=2.1,
+                label=f"Hybrid FEDformer + DLinear (MAE +30m={m_hyb_30['mae']:.4f})",
+            )
+            fx1.set_title(
+                f"Perbandingan FEDformer vs Hybrid (FEDformer + DLinear) pada Data Uji (+30 Menit, n={len(uji)} window)",
+                fontsize=10.5,
+                fontweight="bold",
+            )
+            fx1.set_ylabel("Kadar NH3 (mg/L)")
+            fx1.set_xlabel("Waktu Target (WIB)")
+            fx1.grid(True, linestyle=":", alpha=0.5)
+            fx1.legend(loc="best", fontsize=8.5)
+            fx1.xaxis.set_major_formatter(mdates.DateFormatter("%d-%m %H:%M"))
+
+            lbl_fh = ["FEDformer", "Hybrid (FEDformer + DLinear)"]
+            mae_fh = [m_fed_all["mae"], m_hyb_all["mae"]]
+            rmse_fh = [m_fed_all["rmse"], m_hyb_all["rmse"]]
+            x_fh = np.arange(len(lbl_fh))
+            w_fh = 0.28
+            bf1 = fx2.bar(x_fh - w_fh / 2, mae_fh, width=w_fh, color="#0d9488", label="MAE (mg/L)")
+            bf2 = fx2.bar(x_fh + w_fh / 2, rmse_fh, width=w_fh, color="#2563eb", label="RMSE (mg/L)")
+            for b in list(bf1) + list(bf2):
+                vb = b.get_height()
+                fx2.text(b.get_x() + b.get_width() / 2, vb, f"{vb:.4f}", ha="center", va="bottom", fontsize=8.5)
+            fx2.set_xticks(x_fh)
+            fx2.set_xticklabels(lbl_fh, fontsize=9.5, fontweight="bold")
+            fx2.set_ylabel("Galat (mg/L)")
+            fx2.set_title("Perbandingan Galat Keseluruhan Data Uji (MAE & RMSE, Satuan Asli mg/L)", fontsize=10, fontweight="bold")
+            fx2.grid(True, axis="y", linestyle=":", alpha=0.5)
+            fx2.legend(fontsize=8.5)
+
+            fig_fh.tight_layout()
+            fig_fh.savefig(PATH_UJI_FED_HYB_PNG, dpi=180, facecolor="white")
+            plt.close(fig_fh)
+
+        log(f"Hasil uji & grafik disimpan: {PATH_UJI_METRIK_CSV}, {PATH_UJI_PNG}, {PATH_UJI_BASELINE_PNG}, {PATH_UJI_FED_HYB_PNG}")
     except Exception as e:
         log(f"PERINGATAN: gagal membuat gambar hasil uji ({e}); tabel CSV tetap disimpan.")
 

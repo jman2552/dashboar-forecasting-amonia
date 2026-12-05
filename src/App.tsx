@@ -356,7 +356,7 @@ function TelemetryChart({
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-teal-400 inline-block" />
-            Prediksi Hybrid
+            Prediksi FEDformer
           </span>
           {futureSeries.length > 0 && (
             <span className="inline-flex items-center gap-1.5">
@@ -369,7 +369,7 @@ function TelemetryChart({
             onClick={() =>
               downloadSvgAsPng(svgRef.current, `grafik_aktual_vs_prediksi_${new Date().toISOString().slice(0, 10)}.png`, title, [
                 { label: `Aktual (${unit})`, color: accentColor },
-                { label: 'Prediksi Hybrid', color: '#2dd4bf' },
+                { label: 'Prediksi FEDformer', color: '#2dd4bf' },
                 ...(futureSeries.length > 0 ? [{ label: 'Prakiraan +30m', color: '#34d399', dashed: true }] : []),
               ])
             }
@@ -530,6 +530,7 @@ export default function App() {
   const [copiedName, setCopiedName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const testChartSvgRef = useRef<SVGSVGElement>(null);
+  const hybridComparisonSvgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -783,7 +784,7 @@ export default function App() {
   }, [filteredPred, futureRows, dedupedSensor]);
 
   function downloadHybridAccuracyCsv() {
-    const header = ['Waktu Target (WIB)', 'Data Aktual (mg/L)', 'Data Hybrid (mg/L)', 'Akurasi (%)'];
+    const header = ['Waktu Target (WIB)', 'Data Aktual (mg/L)', 'Data FEDformer (mg/L)', 'Akurasi (%)'];
     const lines = [header.join(',')];
     for (const r of hybridComparison.rows) {
       lines.push(
@@ -799,7 +800,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `aktual_vs_hybrid_akurasi_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `aktual_vs_fedformer_akurasi_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -842,7 +843,7 @@ export default function App() {
 
   function downloadTestSeriesCsv() {
     if (testSeriesPoints.rows.length === 0) return;
-    const header = ['Waktu Target (WIB)', 'Aktual (mg/L)', 'Hybrid (mg/L)', 'Baseline Naif (mg/L)', 'FEDformer (mg/L)', 'DLinear (mg/L)'];
+    const header = ['Waktu Target (WIB)', 'Aktual (mg/L)', 'FEDformer (mg/L)', 'Baseline Naif (mg/L)', 'FEDformer Dasar (mg/L)', 'DLinear (mg/L)'];
     const lines = [header.join(',')];
     for (const r of testSeriesPoints.rows) {
       lines.push(
@@ -1064,7 +1065,7 @@ export default function App() {
               <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Model / Mode</div>
                 <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                  {versiModel} · HYBRID
+                  {versiModel} · FEDFORMER
                 </div>
                 <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                   {predRows.length === 0 ? 'Menunggu predict_loop.py' : `${predRows.length} titik prakiraan`}
@@ -1218,7 +1219,7 @@ export default function App() {
                 </div>
 
                 <TelemetryChart
-                  title="Grafik Pembanding NH3 — Aktual vs Prediksi Hybrid 30 Menit"
+                  title="Grafik Pembanding NH3 — Aktual vs Prediksi FEDformer 30 Menit"
                   unit="mg/L"
                   accentColor="#06b6d4"
                   isDark={isDark}
@@ -1244,37 +1245,184 @@ export default function App() {
                   <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                        Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data Hybrid &amp; Akurasi
+                        Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data FEDformer &amp; Akurasi
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         {hybridComparison.avgAcc !== null
-                          ? `Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi Hybrid (${hybridComparison.maturedCount} titik matang): ${hybridComparison.avgAcc.toFixed(2)}%`
+                          ? `Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi FEDformer (${hybridComparison.maturedCount} titik matang): ${hybridComparison.avgAcc.toFixed(2)}%`
                           : 'Interval tiap 30 menit (:00 & :30 WIB) · Menunggu data aktual untuk menghitung persentase akurasi.'}
                       </p>
                     </div>
                     {hybridComparison.rows.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={downloadHybridAccuracyCsv}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Unduh Tabel Akurasi (CSV)
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadSvgAsPng(
+                              hybridComparisonSvgRef.current,
+                              `grafik_aktual_vs_fedformer_30m_${new Date().toISOString().slice(0, 10)}.png`,
+                              'Perbandingan Tiap 30 Menit: Data Aktual vs Data FEDformer & Akurasi',
+                              [
+                                { label: 'Data Aktual (mg/L)', color: '#2563eb' },
+                                { label: 'Data FEDformer (mg/L)', color: '#0d9488' },
+                                { label: 'Akurasi >= 90%', color: '#10b981' },
+                                { label: 'Akurasi 75–89%', color: '#f59e0b' },
+                              ]
+                            )
+                          }
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-600 rounded-md hover:bg-cyan-500 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Unduh Grafik (PNG)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={downloadHybridAccuracyCsv}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Unduh Tabel Akurasi (CSV)
+                        </button>
+                      </div>
                     )}
                   </div>
 
                   {hybridComparison.rows.length === 0 ? (
                     <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
-                      Belum ada data prediksi 30 menit dari model Hybrid untuk ditampilkan pada tabel perbandingan.
+                      Belum ada data prediksi 30 menit dari model FEDformer untuk ditampilkan pada tabel perbandingan.
                     </div>
                   ) : (
-                    <div className="overflow-x-auto max-h-[360px]">
+                    <>
+                      {(() => {
+                        const pts = [...hybridComparison.rows].reverse();
+                        const w = 960;
+                        const h = 330;
+                        const pL = 56;
+                        const pR = 20;
+                        const topT = 20;
+                        const topB = 185;
+                        const botT = 212;
+                        const botB = 300;
+                        const allVals: number[] = [];
+                        for (const p of pts) {
+                          allVals.push(p.hybrid);
+                          if (p.aktual !== null) allVals.push(p.aktual);
+                        }
+                        const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+                        const rawMax = allVals.length > 0 ? Math.max(...allVals) : 0.1;
+                        const span = Math.max(0.02, rawMax - rawMin);
+                        const minV = Math.max(0, rawMin - span * 0.1);
+                        const maxV = rawMax + span * 0.14;
+                        const toX = (i: number) =>
+                          pts.length === 1
+                            ? (pL + w - pR) / 2
+                            : pL + (i / (pts.length - 1)) * (w - pL - pR);
+                        const toYTop = (v: number) =>
+                          topT + (1 - (v - minV) / (maxV - minV)) * (topB - topT);
+                        const toYBot = (acc: number) =>
+                          botT + (1 - Math.max(0, Math.min(100, acc)) / 100) * (botB - botT);
+                        const makePath = (vals: (number | null)[]) =>
+                          vals
+                            .map((v, i) =>
+                              v === null
+                                ? ''
+                                : `${i === 0 || vals[i - 1] === null ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toYTop(v).toFixed(1)}`
+                            )
+                            .filter(Boolean)
+                            .join(' ');
+                        const yTicksTop = [0, 0.5, 1].map((t) => minV + t * (maxV - minV));
+                        const barW = Math.max(6, Math.min(26, ((w - pL - pR) / Math.max(pts.length, 1)) * 0.55));
+                        return (
+                          <div className="px-5 pt-4 pb-2 border-b border-slate-200 dark:border-slate-800 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                              <span className="font-semibold">Grafik Data Aktual vs Data FEDformer &amp; Akurasi (Tiap 30 Menit)</span>
+                              <div className="flex flex-wrap items-center gap-4">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="w-3 h-0.5 bg-blue-500 inline-block" />
+                                  Aktual (mg/L)
+                                </span>
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="w-3 h-0.5 bg-teal-500 inline-block" />
+                                  FEDformer (mg/L)
+                                </span>
+                                <span className="inline-flex items-center gap-1.5">
+                                  <span className="w-2.5 h-2.5 bg-emerald-500 inline-block rounded-xs" />
+                                  Akurasi (%)
+                                </span>
+                              </div>
+                            </div>
+                            <svg ref={hybridComparisonSvgRef} viewBox={`0 0 ${w} ${h}`} className="w-full h-80">
+                              {yTicksTop.map((tv, idx) => (
+                                <g key={`t_${idx}`}>
+                                  <line x1={pL} x2={w - pR} y1={toYTop(tv)} y2={toYTop(tv)} stroke={isDark ? '#1e293b' : '#e2e8f0'} strokeWidth="1" />
+                                  <text x={pL - 8} y={toYTop(tv) + 4} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                    {tv.toFixed(3)}
+                                  </text>
+                                </g>
+                              ))}
+                              <path d={makePath(pts.map((p) => p.hybrid))} fill="none" stroke="#0d9488" strokeWidth="2.1" />
+                              <path d={makePath(pts.map((p) => p.aktual))} fill="none" stroke="#2563eb" strokeWidth="2.1" />
+                              {pts.map((p, i) => (
+                                <g key={`pt_${p.targetTs}`}>
+                                  <circle cx={toX(i)} cy={toYTop(p.hybrid)} r="3.2" fill="#0d9488" />
+                                  {p.aktual !== null && (
+                                    <circle cx={toX(i)} cy={toYTop(p.aktual)} r="3.2" fill="#2563eb" />
+                                  )}
+                                </g>
+                              ))}
+
+                              {[0, 50, 90, 100].map((accTick) => (
+                                <g key={`b_${accTick}`}>
+                                  <line
+                                    x1={pL}
+                                    x2={w - pR}
+                                    y1={toYBot(accTick)}
+                                    y2={toYBot(accTick)}
+                                    stroke={accTick === 90 ? '#10b981' : isDark ? '#1e293b' : '#e2e8f0'}
+                                    strokeWidth="1"
+                                    strokeDasharray={accTick === 90 ? '4 4' : undefined}
+                                  />
+                                  <text x={pL - 8} y={toYBot(accTick) + 4} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                    {accTick}%
+                                  </text>
+                                </g>
+                              ))}
+                              {pts.map((p, i) => {
+                                if (p.akurasi === null) return null;
+                                const barColor = p.akurasi >= 90 ? '#10b981' : p.akurasi >= 75 ? '#f59e0b' : '#ef4444';
+                                const yTopBar = toYBot(p.akurasi);
+                                return (
+                                  <rect
+                                    key={`bar_${p.targetTs}`}
+                                    x={toX(i) - barW / 2}
+                                    y={yTopBar}
+                                    width={barW}
+                                    height={Math.max(1, botB - yTopBar)}
+                                    fill={barColor}
+                                    opacity="0.88"
+                                    rx="2"
+                                  />
+                                );
+                              })}
+                              <text x={pL} y={h - 8} fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                {pts[0].waktuTarget.slice(5)}
+                              </text>
+                              {pts.length > 1 && (
+                                <text x={w - pR} y={h - 8} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                  {pts[pts.length - 1].waktuTarget.slice(5)}
+                                </text>
+                              )}
+                            </svg>
+                          </div>
+                        );
+                      })()}
+
+                      <div className="overflow-x-auto max-h-[360px]">
                       <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
                         <thead className="bg-slate-100 dark:bg-[#111827] text-slate-600 dark:text-slate-300 sticky top-0 border-b border-slate-200 dark:border-slate-800">
                           <tr>
                             <th className="px-4 py-2.5 font-semibold whitespace-nowrap">Data Aktual (mg/L)</th>
-                            <th className="px-4 py-2.5 font-semibold whitespace-nowrap">Data Hybrid (mg/L)</th>
+                            <th className="px-4 py-2.5 font-semibold whitespace-nowrap">Data FEDformer (mg/L)</th>
                             <th className="px-4 py-2.5 font-semibold whitespace-nowrap text-right">Akurasi (%)</th>
                           </tr>
                         </thead>
@@ -1310,6 +1458,7 @@ export default function App() {
                         </tbody>
                       </table>
                     </div>
+                    </>
                   )}
                 </div>
 
@@ -1323,8 +1472,7 @@ export default function App() {
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                           {testSeriesPoints.isTestSplit
                             ? `Evaluasi Data Uji dari rapor training terakhir (${raporTerakhir?.n_uji ?? testSeriesPoints.rows.length} window) dalam satuan asli mg/L setelah dikembalikan dari standardisasi.`
-                            : `Menampilkan perbandingan pasangan matang 30 menit terbaru (n=${testSeriesPoints.rows.length}). Jalankan latih_terus.py terbaru untuk mengisi penuh grafik per model (FEDformer, DLinear, Hybrid).`}
-                        </p>
+                            : `Menampilkan perbandingan pasangan matang 30 menit terbaru (n=${testSeriesPoints.rows.length}). Jalankan latih_terus.py terbaru untuk mengisi penuh grafik per model.`}</p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {testSeriesPoints.rows.length > 0 && (
@@ -1338,10 +1486,10 @@ export default function App() {
                                   'Hasil Prediksi vs Aktual pada Data Uji (+30 Menit, mg/L)',
                                   [
                                     { label: 'Aktual (mg/L)', color: '#2563eb' },
-                                    { label: 'Hybrid', color: '#0d9488' },
+                                    { label: 'FEDformer', color: '#0d9488' },
                                     { label: 'Baseline Naif', color: '#d97706', dashed: true },
                                     ...(testSeriesPoints.rows.some((r) => r.fedformer !== null)
-                                      ? [{ label: 'FEDformer', color: '#3b82f6', dashed: true }]
+                                      ? [{ label: 'FEDformer (Dasar)', color: '#3b82f6', dashed: true }]
                                       : []),
                                     ...(testSeriesPoints.rows.some((r) => r.dlinear !== null)
                                       ? [{ label: 'DLinear', color: '#7c3aed', dashed: true }]

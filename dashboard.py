@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 import config
@@ -85,9 +86,9 @@ def _render_png_uji_dari_seri(df_seri: pd.DataFrame, df_metrik: pd.DataFrame) ->
         )
         ax1.plot(ts, df_seri["aktual_mgl"], color="#0f172a", linewidth=2.1, label="Aktual (mg/L)")
         if "hybrid_mgl" in df_seri:
-            ax1.plot(ts, df_seri["hybrid_mgl"], color="#0d9488", linewidth=2.0, label="Hybrid (FEDformer+DLinear+Naif)")
+            ax1.plot(ts, df_seri["hybrid_mgl"], color="#0d9488", linewidth=2.0, label="FEDformer")
         if "FEDformer_mgl" in df_seri:
-            ax1.plot(ts, df_seri["FEDformer_mgl"], color="#2563eb", linewidth=1.2, alpha=0.75, linestyle="--", label="FEDformer")
+            ax1.plot(ts, df_seri["FEDformer_mgl"], color="#2563eb", linewidth=1.2, alpha=0.75, linestyle="--", label="FEDformer (Dasar)")
         if "DLinear_mgl" in df_seri:
             ax1.plot(ts, df_seri["DLinear_mgl"], color="#7c3aed", linewidth=1.2, alpha=0.75, linestyle="-.", label="DLinear")
         if "baseline_naif_mgl" in df_seri:
@@ -100,7 +101,7 @@ def _render_png_uji_dari_seri(df_seri: pd.DataFrame, df_metrik: pd.DataFrame) ->
                 r2v = hyb.iloc[0].get("R2 +30m")
                 r2s = f"{float(r2v):.4f}" if pd.notna(r2v) else "-"
                 subjudul += (
-                    f"\nHybrid (+30m): MAE={float(hyb.iloc[0]['MAE +30m (mg/L)']):.4f} mg/L, "
+                    f"\nFEDformer (+30m): MAE={float(hyb.iloc[0]['MAE +30m (mg/L)']):.4f} mg/L, "
                     f"RMSE={float(hyb.iloc[0]['RMSE +30m (mg/L)']):.4f} mg/L, R²={r2s} | "
                     f"Baseline Naif: MAE={float(naf.iloc[0]['MAE +30m (mg/L)']):.4f} mg/L"
                 )
@@ -110,10 +111,60 @@ def _render_png_uji_dari_seri(df_seri: pd.DataFrame, df_metrik: pd.DataFrame) ->
         ax1.legend(loc="best", ncol=3, fontsize=8.5)
 
         if "galat_hybrid_mgl" in df_seri:
-            ax2.plot(ts, df_seri["galat_hybrid_mgl"], color="#0d9488", linewidth=1.5, label="Galat |Hybrid - Aktual|")
+            ax2.plot(ts, df_seri["galat_hybrid_mgl"], color="#0d9488", linewidth=1.5, label="Galat |FEDformer - Aktual|")
         if "galat_naif_mgl" in df_seri:
             ax2.plot(ts, df_seri["galat_naif_mgl"], color="#d97706", linewidth=1.3, linestyle=":", label="Galat |Naif - Aktual|")
         ax2.set_ylabel("Galat Absolut (mg/L)")
+        ax2.set_xlabel("Waktu Target (WIB)")
+        ax2.grid(True, linestyle=":", alpha=0.5)
+        ax2.legend(loc="best", fontsize=8.5)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d-%m %H:%M"))
+        fig.autofmt_xdate(rotation=25)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=180, facecolor="white")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _render_png_banding_30m(df_plot: pd.DataFrame) -> Optional[bytes]:
+    if df_plot.empty:
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.dates as mdates
+        import matplotlib.pyplot as plt
+
+        df_s = df_plot.sort_values("waktu_ts").copy()
+        ts = pd.to_datetime(df_s["waktu_ts"])
+
+        fig, (ax1, ax2) = plt.subplots(
+            2, 1, figsize=(11.5, 6.4), sharex=True, gridspec_kw={"height_ratios": [1.8, 1.0]}
+        )
+        akt_valid = df_s["aktual"].notna()
+        if akt_valid.any():
+            ax1.plot(ts[akt_valid], df_s.loc[akt_valid, "aktual"], color="#2563eb", linewidth=2.0, marker="o", markersize=4, label="Data Aktual (mg/L)")
+        hyb_valid = df_s["hybrid"].notna()
+        if hyb_valid.any():
+            ax1.plot(ts[hyb_valid], df_s.loc[hyb_valid, "hybrid"], color="#0d9488", linewidth=2.0, marker="s", markersize=4, label="Data FEDformer (mg/L)")
+        ax1.set_title("Perbandingan Tiap 30 Menit: Data Aktual vs Data FEDformer & Akurasi", fontsize=10.5, fontweight="bold")
+        ax1.set_ylabel("Kadar NH3 (mg/L)")
+        ax1.grid(True, linestyle=":", alpha=0.5)
+        ax1.legend(loc="best", fontsize=8.5)
+
+        acc_mask = df_s["akurasi"].notna()
+        if acc_mask.any():
+            ts_acc = ts[acc_mask]
+            vals_acc = df_s.loc[acc_mask, "akurasi"].astype(float)
+            colors = ["#10b981" if v >= 90 else ("#f59e0b" if v >= 75 else "#ef4444") for v in vals_acc]
+            bar_w = pd.Timedelta(minutes=18)
+            ax2.bar(ts_acc, vals_acc, width=bar_w, color=colors, alpha=0.85, label="Akurasi (%)")
+            ax2.axhline(90, color="#10b981", linestyle="--", linewidth=1.0, alpha=0.7, label="Target 90%")
+        ax2.set_ylim(0, 108)
+        ax2.set_ylabel("Akurasi (%)")
         ax2.set_xlabel("Waktu Target (WIB)")
         ax2.grid(True, linestyle=":", alpha=0.5)
         ax2.legend(loc="best", fontsize=8.5)
@@ -526,7 +577,7 @@ def buat_grafik_utama(
                 x=prak_f["waktu_target"],
                 y=prak_f["prediksi"],
                 mode="lines",
-                name="Prediksi Hybrid (30 mnt sebelum T)",
+                name="Prediksi FEDformer (30 mnt sebelum T)",
                 line=dict(color="#0d9488", width=2.2),
             )
         )
@@ -668,7 +719,7 @@ def main() -> None:
 
     c5, c6, c7 = st.columns(3)
     c5.metric("Versi Model Aktif", str(versi_aktif))
-    c6.metric("Mode Prediksi", "HYBRID")
+    c6.metric("Mode Prediksi", "FEDFORMER")
     c7.metric("Terakhir Model Dilatih", kapan_dilatih_ringkas)
 
     # =================== 2. PANEL PERINGATAN DINI ===================
@@ -720,8 +771,8 @@ def main() -> None:
     else:
         st.info("Belum ada data sensor maupun titik prakiraan terbaru untuk dievaluasi oleh panel peringatan dini.")
 
-    # =================== 3. GRAFIK UTAMA (AKTUAL VS PREDIKSI HYBRID 30 MENIT) ===================
-    st.subheader("Grafik Utama: Pembanding Aktual vs Prediksi Hybrid 30 Menit")
+    # =================== 3. GRAFIK UTAMA (AKTUAL VS PREDIKSI FEDFORMER 30 MENIT) ===================
+    st.subheader("Grafik Utama: Pembanding Aktual vs Prediksi FEDformer 30 Menit")
     rentang = st.radio("Rentang Waktu", ["6 jam", "24 jam", "Semua"], index=1, horizontal=True)
 
     df_prak_30 = (
@@ -732,7 +783,7 @@ def main() -> None:
 
     if df_prak_30.empty:
         st.caption(
-            "Garis **Prediksi Hybrid 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` berjalan memperbarui prakiraan **30 menit ke depan** secara berkala."
+            "Garis **Prediksi FEDformer 30 Menit** pembanding akan muncul otomatis begitu model selesai dilatih dan `predict_loop.py` berjalan memperbarui prakiraan **30 menit ke depan** secara berkala."
         )
 
     fig_utama = buat_grafik_utama(df_aktual, df_prak_30, df_terbaru, rentang)
@@ -766,8 +817,8 @@ def main() -> None:
         delta_color="off",
     )
 
-    # =================== TABEL AKTUAL VS HYBRID & AKURASI ===================
-    st.subheader("Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data Hybrid & Akurasi")
+    # =================== TABEL AKTUAL VS FEDFORMER & AKURASI ===================
+    st.subheader("Tabel Perbandingan (Tiap 30 Menit): Data Aktual vs Data FEDformer & Akurasi")
     sumber_hybrid = prak_rentang.copy() if not prak_rentang.empty else pd.DataFrame(
         columns=["waktu_target", "prediksi", "aktual"]
     )
@@ -808,6 +859,7 @@ def main() -> None:
         )
 
         baris_banding = []
+        baris_plot = []
         idx_waktu = []
         daftar_akurasi = []
         for _, r in sumber_hybrid.iterrows():
@@ -838,34 +890,120 @@ def main() -> None:
             baris_banding.append(
                 {
                     "Data Aktual (mg/L)": f"{float(akt):.4f}" if pd.notna(akt) else "Menunggu",
-                    "Data Hybrid (mg/L)": f"{float(hyb):.4f}" if pd.notna(hyb) else "-",
+                    "Data FEDformer (mg/L)": f"{float(hyb):.4f}" if pd.notna(hyb) else "-",
                     "Akurasi (%)": acc_str,
+                }
+            )
+            baris_plot.append(
+                {
+                    "waktu_ts": wt,
+                    "aktual": float(akt) if pd.notna(akt) else np.nan,
+                    "hybrid": float(hyb) if pd.notna(hyb) else np.nan,
+                    "akurasi": float(acc_val) if acc_val is not None else np.nan,
                 }
             )
 
         if baris_banding:
             df_banding = pd.DataFrame(baris_banding, index=pd.Index(idx_waktu, name="Waktu Target (WIB)"))
+            df_plot_banding = pd.DataFrame(baris_plot).sort_values("waktu_ts")
             if daftar_akurasi:
                 st.caption(
-                    f"Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi Hybrid ({len(daftar_akurasi)} titik matang pada rentang {rentang}): "
-                    f"**{float(np.mean(daftar_akurasi)):.2f}%** · Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+                    f"Interval tiap 30 menit (:00 & :30 WIB) · Rata-rata akurasi FEDformer ({len(daftar_akurasi)} titik matang pada rentang {rentang}): "
+                    f"**{float(np.mean(daftar_akurasi)):.2f}%** · Rumus: `max(0, 1 - |FEDformer - Aktual| / Aktual) × 100%`"
                 )
             else:
                 st.caption(
                     "Interval tiap 30 menit (:00 & :30 WIB) · Menunggu data aktual untuk menghitung persentase akurasi. "
-                    "Rumus: `max(0, 1 - |Hybrid - Aktual| / Aktual) × 100%`"
+                    "Rumus: `max(0, 1 - |FEDformer - Aktual| / Aktual) × 100%`"
                 )
+
+            fig_banding = make_subplots(
+                rows=2,
+                cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.10,
+                row_heights=[0.64, 0.36],
+            )
+            df_akt_p = df_plot_banding.dropna(subset=["aktual"])
+            if not df_akt_p.empty:
+                fig_banding.add_trace(
+                    go.Scatter(
+                        x=df_akt_p["waktu_ts"],
+                        y=df_akt_p["aktual"],
+                        mode="lines+markers",
+                        name="Data Aktual (mg/L)",
+                        line=dict(color="#60a5fa", width=2.2),
+                        marker=dict(size=6),
+                    ),
+                    row=1,
+                    col=1,
+                )
+            df_hyb_p = df_plot_banding.dropna(subset=["hybrid"])
+            if not df_hyb_p.empty:
+                fig_banding.add_trace(
+                    go.Scatter(
+                        x=df_hyb_p["waktu_ts"],
+                        y=df_hyb_p["hybrid"],
+                        mode="lines+markers",
+                        name="Data FEDformer (mg/L)",
+                        line=dict(color="#14b8a6", width=2.2),
+                        marker=dict(size=6, symbol="square"),
+                    ),
+                    row=1,
+                    col=1,
+                )
+            df_acc_p = df_plot_banding.dropna(subset=["akurasi"])
+            if not df_acc_p.empty:
+                acc_colors = [
+                    "#10b981" if v >= 90 else ("#f59e0b" if v >= 75 else "#ef4444")
+                    for v in df_acc_p["akurasi"]
+                ]
+                fig_banding.add_trace(
+                    go.Bar(
+                        x=df_acc_p["waktu_ts"],
+                        y=df_acc_p["akurasi"],
+                        name="Akurasi (%)",
+                        marker_color=acc_colors,
+                    ),
+                    row=2,
+                    col=1,
+                )
+            fig_banding.update_yaxes(title_text="NH3 (mg/L)", row=1, col=1)
+            fig_banding.update_yaxes(title_text="Akurasi (%)", range=[0, 108], row=2, col=1)
+            fig_banding.update_xaxes(title_text="Waktu Target (WIB)", row=2, col=1)
+            fig_banding.update_layout(
+                height=440,
+                margin=dict(l=10, r=10, t=35, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                hovermode="x unified",
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+            )
+            st.plotly_chart(fig_banding, use_container_width=True)
+
             st.dataframe(df_banding, use_container_width=True, height=340)
-            st.download_button(
+            png_banding_bytes = _render_png_banding_30m(df_plot_banding)
+            dl_bd1, dl_bd2 = st.columns(2)
+            if png_banding_bytes:
+                dl_bd1.download_button(
+                    label="Unduh Grafik Perbandingan 30m (PNG)",
+                    data=png_banding_bytes,
+                    file_name=f"grafik_aktual_vs_fedformer_30m_{sekarang_lokal():%Y%m%d_%H%M}.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+            dl_bd2.download_button(
                 label="Unduh Tabel Akurasi (CSV)",
                 data=df_banding.to_csv(index=True).encode("utf-8"),
-                file_name=f"aktual_vs_hybrid_akurasi_30m_{sekarang_lokal():%Y%m%d_%H%M}.csv",
+                file_name=f"aktual_vs_fedformer_akurasi_30m_{sekarang_lokal():%Y%m%d_%H%M}.csv",
                 mime="text/csv",
+                use_container_width=True,
             )
         else:
             st.info("Menunggu titik prediksi pada kelipatan 30 menit (:00 / :30 WIB).")
     else:
-        st.info("Belum ada data prediksi 30 menit dari model Hybrid untuk ditampilkan pada tabel perbandingan.")
+        st.info("Belum ada data prediksi 30 menit dari model FEDformer untuk ditampilkan pada tabel perbandingan.")
 
     # =================== TABEL DATA RIWAYAT SENSOR ===================
     st.subheader("Tabel Data Riwayat — Seluruh data riwayat")
@@ -996,8 +1134,8 @@ def main() -> None:
         st.markdown("**Model Aktif (`aktif.json`)**")
         if aktif:
             aktif_bersih = dict(aktif)
-            if aktif_bersih.get("mode") in ("naif", "model", "cadangan"):
-                aktif_bersih["mode"] = "hybrid"
+            if aktif_bersih.get("mode") in ("naif", "model", "cadangan", "hybrid"):
+                aktif_bersih["mode"] = "fedformer"
             st.json(aktif_bersih)
         else:
             st.info("Belum ada `aktif.json`.")
@@ -1007,14 +1145,14 @@ def main() -> None:
         if rapor:
             r1, r2 = st.columns(2)
             r1.metric("Model Mentah (Uji)", f"{(rapor.get('mae_model_mentah') or 0):.4f}")
-            label_hybrid = "Hybrid (Uji)" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
+            label_hybrid = "FEDformer (Uji)" if "bobot_rata" in rapor or "model_names" in rapor else "Model + Alpha"
             r2.metric(label_hybrid, f"{(rapor.get('mae_model_alpha') or 0):.4f}")
             if rapor.get("model_names"):
                 st.write(f"**Model:** `{' + '.join(rapor.get('model_names', []))}`")
             if isinstance(rapor.get("bobot_rata"), dict):
                 bobot_str = ", ".join(f"{k}: {v:.2f}" for k, v in rapor["bobot_rata"].items())
                 st.write(f"**Bobot Rata-Rata:** {bobot_str}")
-            mode_rapor = "hybrid" if rapor.get("mode") in ("model", "naif", "cadangan") else rapor.get("mode", "-")
+            mode_rapor = "fedformer" if rapor.get("mode") in ("model", "naif", "cadangan", "hybrid") else rapor.get("mode", "-")
             alasan_rapor = str(rapor.get("alasan_keputusan", "-") or "-")
             alasan_rapor = alasan_rapor.replace("dari Naif dan ", "").replace("Naif", "batas dasar").replace("naif", "batas dasar")
             st.write(f"**Keputusan:** `{rapor.get('keputusan', '-')}` (mode: `{mode_rapor}`)")
@@ -1025,8 +1163,8 @@ def main() -> None:
             }
             if isinstance(rapor_bersih.get("alasan_keputusan"), str):
                 rapor_bersih["alasan_keputusan"] = alasan_rapor
-            if rapor_bersih.get("mode") in ("model", "naif", "cadangan"):
-                rapor_bersih["mode"] = "hybrid"
+            if rapor_bersih.get("mode") in ("model", "naif", "cadangan", "hybrid"):
+                rapor_bersih["mode"] = "fedformer"
             with st.expander("Lihat JSON Rapor Lengkap"):
                 st.json(rapor_bersih)
         else:
@@ -1097,9 +1235,9 @@ def main() -> None:
         fig_uji = go.Figure()
         fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["aktual_mgl"], mode="lines", name="Aktual (mg/L)", line=dict(color="#60a5fa", width=2.4)))
         if "hybrid_mgl" in df_seri_plot:
-            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["hybrid_mgl"], mode="lines", name="Hybrid", line=dict(color="#14b8a6", width=2.2)))
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["hybrid_mgl"], mode="lines", name="FEDformer", line=dict(color="#14b8a6", width=2.2)))
         if "FEDformer_mgl" in df_seri_plot:
-            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["FEDformer_mgl"], mode="lines", name="FEDformer", line=dict(color="#3b82f6", width=1.4, dash="dash")))
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["FEDformer_mgl"], mode="lines", name="FEDformer (Dasar)", line=dict(color="#3b82f6", width=1.4, dash="dash")))
         if "DLinear_mgl" in df_seri_plot:
             fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["DLinear_mgl"], mode="lines", name="DLinear", line=dict(color="#a855f7", width=1.4, dash="dashdot")))
         if "baseline_naif_mgl" in df_seri_plot:
@@ -1257,7 +1395,7 @@ def main() -> None:
             .reset_index(drop=True)
         )
         if "mode" in tampil_prak.columns:
-            tampil_prak["mode"] = tampil_prak["mode"].replace({"model": "hybrid", "naif": "hybrid", "cadangan": "hybrid"})
+            tampil_prak["mode"] = tampil_prak["mode"].replace({"model": "fedformer", "naif": "fedformer", "cadangan": "fedformer", "hybrid": "fedformer"})
         st.dataframe(tampil_prak.head(300), use_container_width=True)
         csv_bytes = tampil_prak.to_csv(index=False).encode("utf-8")
         st.download_button(

@@ -128,61 +128,6 @@ def _render_png_uji_dari_seri(df_seri: pd.DataFrame, df_metrik: pd.DataFrame) ->
         return None
 
 
-def _render_png_baseline_dari_df(df_metrik: pd.DataFrame, df_horizon: pd.DataFrame) -> Optional[bytes]:
-    if df_metrik.empty or "Model" not in df_metrik.columns:
-        return None
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        has_h = not df_horizon.empty and "Horizon (menit)" in df_horizon.columns
-        if has_h:
-            fig, (bx1, bx2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
-        else:
-            fig, bx1 = plt.subplots(1, 1, figsize=(7.6, 4.6))
-            bx2 = None
-
-        labels_b = list(df_metrik["Model"])
-        x_pos = np.arange(len(labels_b))
-        has_rmse = "RMSE (mg/L)" in df_metrik.columns and df_metrik["RMSE (mg/L)"].notna().any()
-        if has_rmse:
-            lebar = 0.36
-            b1 = bx1.bar(x_pos - lebar / 2, df_metrik["MAE (mg/L)"], width=lebar, color="#0d9488", label="MAE (mg/L)")
-            b2 = bx1.bar(x_pos + lebar / 2, df_metrik["RMSE (mg/L)"].fillna(0), width=lebar, color="#2563eb", label="RMSE (mg/L)")
-            bars_all = list(b1) + list(b2)
-        else:
-            b1 = bx1.bar(x_pos, df_metrik["MAE (mg/L)"], width=0.5, color="#0d9488", label="MAE (mg/L)")
-            bars_all = list(b1)
-        for b in bars_all:
-            v = b.get_height()
-            bx1.text(b.get_x() + b.get_width() / 2, v, f"{v:.4f}", ha="center", va="bottom", fontsize=7.5)
-        bx1.set_xticks(x_pos)
-        bx1.set_xticklabels(labels_b, rotation=20, ha="right", fontsize=8.5)
-        bx1.set_ylabel("Galat dalam Satuan Asli (mg/L)")
-        bx1.set_title("Perbandingan Metrik dengan Baseline (Data Uji)", fontsize=10, fontweight="bold")
-        bx1.grid(True, axis="y", linestyle=":", alpha=0.5)
-        bx1.legend(fontsize=8.5)
-
-        if bx2 is not None:
-            for mdl in df_horizon["Model"].unique():
-                sub_h = df_horizon[df_horizon["Model"] == mdl]
-                bx2.plot(sub_h["Horizon (menit)"], sub_h["MAE (mg/L)"], marker="o", linewidth=1.8, markersize=4.5, label=mdl)
-            bx2.set_xlabel("Horizon Prediksi (Menit ke Depan)")
-            bx2.set_ylabel("MAE (mg/L)")
-            bx2.set_title("MAE per Horizon (+5 s/d +30 Menit)", fontsize=10, fontweight="bold")
-            bx2.grid(True, linestyle=":", alpha=0.5)
-            bx2.legend(fontsize=8)
-
-        fig.tight_layout()
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=180, facecolor="white")
-        plt.close(fig)
-        return buf.getvalue()
-    except Exception:
-        return None
-
-
 def _zona_nh3(nilai: Optional[float]) -> Tuple[str, str]:
     if nilai is None or pd.isna(nilai):
         return "Tidak Ada Data", "off"
@@ -375,10 +320,8 @@ def muat_data_cloud() -> Dict[str, Any]:
         riwayat_training=pd.DataFrame(pred_node.get("riwayat_training") or []),
         rapor_evaluasi=pd.DataFrame(pred_node.get("rapor_evaluasi") or []),
         tabel_metrik_uji=pd.DataFrame(rapor_cloud.get("tabel_metrik_uji") or []),
-        tabel_horizon_uji=pd.DataFrame(rapor_cloud.get("metrik_per_horizon_uji") or []),
         hasil_uji_prediksi=pd.DataFrame(rapor_cloud.get("seri_uji_30m") or []),
         png_uji=None,
-        png_baseline=None,
         png_loss=None,
         png_loss_fed=None,
         riwayat_loss=pd.DataFrame(),
@@ -449,9 +392,6 @@ def muat_data_lokal() -> Dict[str, Any]:
     tbl_uji_csv = _baca_csv_aman(os.path.join(art_dir, "tabel_metrik_uji.csv"))
     if tbl_uji_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("tabel_metrik_uji"):
         tbl_uji_csv = pd.DataFrame(rapor_lokal["tabel_metrik_uji"])
-    tbl_hor_csv = _baca_csv_aman(os.path.join(art_dir, "tabel_metrik_horizon_uji.csv"))
-    if tbl_hor_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("metrik_per_horizon_uji"):
-        tbl_hor_csv = pd.DataFrame(rapor_lokal["metrik_per_horizon_uji"])
     seri_uji_csv = _baca_csv_aman(os.path.join(art_dir, "hasil_uji_prediksi.csv"))
     if seri_uji_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("seri_uji_30m"):
         seri_uji_csv = pd.DataFrame(rapor_lokal["seri_uji_30m"])
@@ -470,10 +410,8 @@ def muat_data_lokal() -> Dict[str, Any]:
         riwayat_training=_baca_csv_aman(os.path.join(art_dir, "riwayat_training.csv")),
         rapor_evaluasi=_baca_csv_aman(os.path.join(art_dir, "rapor_evaluasi.csv")),
         tabel_metrik_uji=tbl_uji_csv,
-        tabel_horizon_uji=tbl_hor_csv,
         hasil_uji_prediksi=seri_uji_csv,
         png_uji=_baca_bytes_aman(os.path.join(art_dir, "hasil_uji_prediksi_vs_aktual.png")),
-        png_baseline=_baca_bytes_aman(os.path.join(art_dir, "perbandingan_baseline_uji.png")),
         png_loss=_baca_bytes_aman(os.path.join(art_dir, "kurva_loss.png")),
         png_loss_fed=_baca_bytes_aman(os.path.join(art_dir, "kurva_loss_fedformer.png")),
         riwayat_loss=_baca_csv_aman(os.path.join(art_dir, "riwayat_loss.csv")),
@@ -1121,9 +1059,8 @@ def main() -> None:
         st.dataframe(rap_tampil, use_container_width=True)
 
     # =================== 5B. HASIL PREDIKSI PADA DATA UJI (UNTUK SKRIPSI & UNDUH) ===================
-    st.subheader("Hasil Prediksi pada Data Uji (30 Menit ke Depan & Perbandingan Baseline)")
+    st.subheader("Hasil Prediksi pada Data Uji (30 Menit ke Depan)")
     df_metrik_uji = data.get("tabel_metrik_uji") if isinstance(data.get("tabel_metrik_uji"), pd.DataFrame) else pd.DataFrame()
-    df_hor_uji = data.get("tabel_horizon_uji") if isinstance(data.get("tabel_horizon_uji"), pd.DataFrame) else pd.DataFrame()
     df_seri_uji = data.get("hasil_uji_prediksi") if isinstance(data.get("hasil_uji_prediksi"), pd.DataFrame) else pd.DataFrame()
 
     # Fallback bila rapor_terakhir berasal dari versi training lama (hanya punya mae_naif, mae_mentah_per_model, mae_model_alpha)
@@ -1203,34 +1140,6 @@ def main() -> None:
             "(menghasilkan `artifacts/hasil_uji_prediksi_vs_aktual.png` dan menyinkronkannya ke `rapor_terakhir.json`)."
         )
 
-    if not df_metrik_uji.empty:
-        st.markdown("**Grafik Perbandingan Baseline pada Data Uji (Satuan Asli mg/L)**")
-
-        fig_base = go.Figure()
-        fig_base.add_trace(go.Bar(name="MAE (mg/L)", x=df_metrik_uji["Model"], y=df_metrik_uji["MAE (mg/L)"], marker_color="#14b8a6"))
-        if "RMSE (mg/L)" in df_metrik_uji.columns and df_metrik_uji["RMSE (mg/L)"].notna().any():
-            fig_base.add_trace(go.Bar(name="RMSE (mg/L)", x=df_metrik_uji["Model"], y=df_metrik_uji["RMSE (mg/L)"], marker_color="#3b82f6"))
-        fig_base.update_layout(
-            barmode="group",
-            height=340,
-            margin=dict(l=10, r=10, t=35, b=10),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-            yaxis_title="Galat dalam Satuan Asli (mg/L)",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-        )
-        st.plotly_chart(fig_base, use_container_width=True)
-
-        png_base_bytes = data.get("png_baseline") or _render_png_baseline_dari_df(df_metrik_uji, df_hor_uji)
-        if png_base_bytes:
-            st.download_button(
-                label="Unduh Grafik Perbandingan Baseline (PNG)",
-                data=png_base_bytes,
-                file_name=f"perbandingan_baseline_uji_{sekarang_lokal():%Y%m%d_%H%M}.png",
-                mime="image/png",
-                use_container_width=True,
-            )
 
     if data.get("png_loss") or data.get("png_loss_fed"):
         st.markdown("**Kurva Loss Latih & Validasi**")

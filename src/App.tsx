@@ -530,7 +530,6 @@ export default function App() {
   const [copiedName, setCopiedName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const testChartSvgRef = useRef<SVGSVGElement>(null);
-  const baselineBarSvgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -805,44 +804,6 @@ export default function App() {
     URL.revokeObjectURL(url);
   }
 
-  const testMetricsTable = useMemo<TestMetricRow[]>(() => {
-    if (raporTerakhir?.tabel_metrik_uji && raporTerakhir.tabel_metrik_uji.length > 0) {
-      return raporTerakhir.tabel_metrik_uji;
-    }
-    if (raporTerakhir?.mae_naif !== undefined) {
-      const maeN = raporTerakhir.mae_naif;
-      const rows: TestMetricRow[] = [
-        { Model: 'Baseline Naif', 'MAE (mg/L)': maeN, 'Perbaikan vs Naif (%)': 0 },
-      ];
-      if (raporTerakhir.mae_mentah_per_model) {
-        for (const [k, v] of Object.entries(raporTerakhir.mae_mentah_per_model)) {
-          rows.push({
-            Model: k,
-            'MAE (mg/L)': v,
-            'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
-          });
-        }
-      }
-      if (raporTerakhir.mae_model_mentah !== undefined) {
-        const v = raporTerakhir.mae_model_mentah;
-        rows.push({
-          Model: 'Rata-rata Mentah',
-          'MAE (mg/L)': v,
-          'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
-        });
-      }
-      if (raporTerakhir.mae_model_alpha !== undefined) {
-        const v = raporTerakhir.mae_model_alpha;
-        rows.push({
-          Model: 'Hybrid',
-          'MAE (mg/L)': v,
-          'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
-        });
-      }
-      return rows;
-    }
-    return [];
-  }, [raporTerakhir]);
 
   const testSeriesPoints = useMemo(() => {
     if (raporTerakhir?.seri_uji_30m && raporTerakhir.seri_uji_30m.length > 0) {
@@ -1352,17 +1313,17 @@ export default function App() {
                   )}
                 </div>
 
-                {(testSeriesPoints.rows.length > 0 || testMetricsTable.length > 0) && (
+                {testSeriesPoints.rows.length > 0 && (
                   <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-5 space-y-5">
                     <div className="flex flex-wrap items-start justify-between gap-4">
                       <div>
                         <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                          Hasil Prediksi pada Data Uji (30 Menit ke Depan &amp; Perbandingan Baseline)
+                          Hasil Prediksi pada Data Uji (30 Menit ke Depan)
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                           {testSeriesPoints.isTestSplit
                             ? `Evaluasi Data Uji dari rapor training terakhir (${raporTerakhir?.n_uji ?? testSeriesPoints.rows.length} window) dalam satuan asli mg/L setelah dikembalikan dari standardisasi.`
-                            : `Menampilkan perbandingan pasangan matang 30 menit terbaru (n=${testSeriesPoints.rows.length}) serta ringkasan metrik uji terhadap Baseline Naif. Jalankan latih_terus.py terbaru untuk mengisi penuh grafik per model (FEDformer, DLinear, Hybrid).`}
+                            : `Menampilkan perbandingan pasangan matang 30 menit terbaru (n=${testSeriesPoints.rows.length}). Jalankan latih_terus.py terbaru untuk mengisi penuh grafik per model (FEDformer, DLinear, Hybrid).`}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -1467,120 +1428,6 @@ export default function App() {
                       );
                     })()}
 
-                    {testMetricsTable.length > 0 && (
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                            Grafik Perbandingan Baseline (MAE &amp; RMSE, Satuan Asli mg/L)
-                          </h4>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                downloadSvgAsPng(
-                                  baselineBarSvgRef.current,
-                                  `perbandingan_baseline_${new Date().toISOString().slice(0, 10)}.png`,
-                                  'Perbandingan MAE & RMSE dengan Baseline (Data Uji, mg/L)',
-                                  [
-                                    { label: 'MAE (mg/L)', color: '#0d9488' },
-                                    { label: 'RMSE (mg/L)', color: '#2563eb' },
-                                  ]
-                                )
-                              }
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-cyan-600 rounded hover:bg-cyan-500 transition-colors"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              Unduh Grafik Baseline (PNG)
-                            </button>
-                          </div>
-                        </div>
-
-                        {(() => {
-                          const w = 960;
-                          const h = 230;
-                          const pL = 56;
-                          const pR = 24;
-                          const pT = 22;
-                          const pB = 46;
-                          const maxVal = Math.max(
-                            0.01,
-                            ...testMetricsTable.map((r) => Math.max(r['MAE (mg/L)'], r['RMSE (mg/L)'] ?? 0))
-                          ) * 1.18;
-                          const n = testMetricsTable.length;
-                          const groupW = (w - pL - pR) / Math.max(n, 1);
-                          const hasRmse = testMetricsTable.some((r) => r['RMSE (mg/L)'] !== null && r['RMSE (mg/L)'] !== undefined);
-                          const barW = Math.min(44, groupW * (hasRmse ? 0.3 : 0.45));
-                          const toY = (v: number) => pT + (1 - v / maxVal) * (h - pT - pB);
-                          const baseY = h - pB;
-                          return (
-                            <svg ref={baselineBarSvgRef} viewBox={`0 0 ${w} ${h}`} className="w-full h-56">
-                              {[0, 0.25, 0.5, 0.75, 1].map((t, idx) => {
-                                const tv = t * maxVal;
-                                return (
-                                  <g key={idx}>
-                                    <line x1={pL} x2={w - pR} y1={toY(tv)} y2={toY(tv)} stroke={isDark ? '#1e293b' : '#e2e8f0'} strokeWidth="1" />
-                                    <text x={pL - 8} y={toY(tv) + 4} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
-                                      {tv.toFixed(4)}
-                                    </text>
-                                  </g>
-                                );
-                              })}
-                              {testMetricsTable.map((r, i) => {
-                                const cx = pL + (i + 0.5) * groupW;
-                                const maeH = baseY - toY(r['MAE (mg/L)']);
-                                const rmseVal = r['RMSE (mg/L)'];
-                                const rmseH = rmseVal !== null && rmseVal !== undefined ? baseY - toY(rmseVal) : 0;
-                                return (
-                                  <g key={r.Model}>
-                                    <rect
-                                      x={hasRmse ? cx - barW - 2 : cx - barW / 2}
-                                      y={toY(r['MAE (mg/L)'])}
-                                      width={barW}
-                                      height={Math.max(1, maeH)}
-                                      fill="#0d9488"
-                                      rx="2"
-                                    />
-                                    <text
-                                      x={hasRmse ? cx - barW / 2 - 2 : cx}
-                                      y={toY(r['MAE (mg/L)']) - 4}
-                                      textAnchor="middle"
-                                      fill="#0d9488"
-                                      style={{ fontFamily: 'monospace', fontSize: '9px' }}
-                                    >
-                                      {r['MAE (mg/L)'].toFixed(4)}
-                                    </text>
-                                    {hasRmse && rmseVal !== null && rmseVal !== undefined && (
-                                      <>
-                                        <rect
-                                          x={cx + 2}
-                                          y={toY(rmseVal)}
-                                          width={barW}
-                                          height={Math.max(1, rmseH)}
-                                          fill="#2563eb"
-                                          rx="2"
-                                        />
-                                        <text
-                                          x={cx + barW / 2 + 2}
-                                          y={toY(rmseVal) - 4}
-                                          textAnchor="middle"
-                                          fill="#3b82f6"
-                                          style={{ fontFamily: 'monospace', fontSize: '9px' }}
-                                        >
-                                          {rmseVal.toFixed(4)}
-                                        </text>
-                                      </>
-                                    )}
-                                    <text x={cx} y={h - 14} textAnchor="middle" fill="#64748b" style={{ fontFamily: 'sans-serif', fontSize: '10px' }}>
-                                      {r.Model}
-                                    </text>
-                                  </g>
-                                );
-                              })}
-                            </svg>
-                          );
-                        })()}
-                      </div>
-                    )}
                   </div>
                 )}
 

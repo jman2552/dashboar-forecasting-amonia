@@ -1204,8 +1204,7 @@ def main() -> None:
         )
 
     if not df_metrik_uji.empty:
-        st.markdown("**Tabel Metrik & Perbandingan Baseline pada Data Uji (Satuan Asli mg/L)**")
-        st.dataframe(df_metrik_uji, use_container_width=True, hide_index=True)
+        st.markdown("**Grafik Perbandingan Baseline pada Data Uji (Satuan Asli mg/L)**")
 
         fig_base = go.Figure()
         fig_base.add_trace(go.Bar(name="MAE (mg/L)", x=df_metrik_uji["Model"], y=df_metrik_uji["MAE (mg/L)"], marker_color="#14b8a6"))
@@ -1224,22 +1223,14 @@ def main() -> None:
         st.plotly_chart(fig_base, use_container_width=True)
 
         png_base_bytes = data.get("png_baseline") or _render_png_baseline_dari_df(df_metrik_uji, df_hor_uji)
-        dl_b1, dl_b2 = st.columns(2)
         if png_base_bytes:
-            dl_b1.download_button(
+            st.download_button(
                 label="Unduh Grafik Perbandingan Baseline (PNG)",
                 data=png_base_bytes,
                 file_name=f"perbandingan_baseline_uji_{sekarang_lokal():%Y%m%d_%H%M}.png",
                 mime="image/png",
                 use_container_width=True,
             )
-        dl_b2.download_button(
-            label="Unduh Tabel Metrik Uji (CSV)",
-            data=df_metrik_uji.to_csv(index=False).encode("utf-8"),
-            file_name=f"tabel_metrik_uji_{sekarang_lokal():%Y%m%d_%H%M}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
 
     if data.get("png_loss") or data.get("png_loss_fed"):
         st.markdown("**Kurva Loss Latih & Validasi**")

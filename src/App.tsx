@@ -154,6 +154,109 @@ function zonaText(nh3: number | null): { label: string; colorClass: string } {
   return { label: 'Aman (< 0.05 mg/L)', colorClass: 'text-emerald-600 dark:text-emerald-400' };
 }
 
+interface TestMetricRow {
+  Model: string;
+  'MAE (mg/L)': number;
+  MSE?: number | null;
+  'RMSE (mg/L)'?: number | null;
+  'MAPE (%)'?: number | null;
+  R2?: number | null;
+  'Perbaikan vs Naif (%)'?: number | null;
+  'MAE +30m (mg/L)'?: number | null;
+  'RMSE +30m (mg/L)'?: number | null;
+  'R2 +30m'?: number | null;
+}
+
+interface TestSeriesRow {
+  waktu_target_30m: string;
+  aktual_mgl: number;
+  hybrid_mgl: number;
+  baseline_naif_mgl?: number | null;
+  FEDformer_mgl?: number | null;
+  DLinear_mgl?: number | null;
+}
+
+interface RaporTerakhir {
+  waktu?: string;
+  n_uji?: number;
+  mae_naif?: number;
+  mae_model_mentah?: number;
+  mae_model_alpha?: number;
+  mae_mentah_per_model?: Record<string, number>;
+  perbaikan_vs_naif_persen?: number;
+  tabel_metrik_uji?: TestMetricRow[];
+  seri_uji_30m?: TestSeriesRow[];
+}
+
+function downloadSvgAsPng(
+  svgEl: SVGSVGElement | null,
+  filename: string,
+  title: string,
+  legendItems: { label: string; color: string; dashed?: boolean }[] = []
+) {
+  if (!svgEl) return;
+  const vb = svgEl.viewBox.baseVal;
+  const svgW = vb && vb.width ? vb.width : 960;
+  const svgH = vb && vb.height ? vb.height : 320;
+  const headerH = legendItems.length > 0 ? 64 : 42;
+  const scale = 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = svgW * scale;
+  canvas.height = (svgH + headerH) * scale;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const clone = svgEl.cloneNode(true) as SVGSVGElement;
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', String(svgW));
+  clone.setAttribute('height', String(svgH));
+  const xml = new XMLSerializer().serializeToString(clone);
+  const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(svgBlob);
+  const img = new Image();
+  img.onload = () => {
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, svgW, svgH + headerH);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 14px ui-sans-serif, system-ui, -apple-system, sans-serif';
+    ctx.fillText(title, 18, 24);
+
+    if (legendItems.length > 0) {
+      let lx = 18;
+      const ly = 46;
+      ctx.font = '11px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      for (const item of legendItems) {
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash(item.dashed ? [5, 3] : []);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly - 4);
+        ctx.lineTo(lx + 18, ly - 4);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#334155';
+        ctx.fillText(item.label, lx + 23, ly);
+        lx += 23 + ctx.measureText(item.label).width + 16;
+      }
+    }
+
+    ctx.drawImage(img, 0, headerH, svgW, svgH);
+    URL.revokeObjectURL(url);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const pngUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = pngUrl;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(pngUrl);
+    }, 'image/png');
+  };
+  img.src = url;
+}
+
 interface TelemetryChartProps {
   title: string;
   unit: string;
@@ -176,6 +279,7 @@ function TelemetryChart({
   isDark,
 }: TelemetryChartProps) {
   const [hoverTs, setHoverTs] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
   const w = 960;
   const h = 300;
   const padL = 54;
@@ -260,11 +364,26 @@ function TelemetryChart({
               Prakiraan ke depan
             </span>
           )}
+          <button
+            type="button"
+            onClick={() =>
+              downloadSvgAsPng(svgRef.current, `grafik_aktual_vs_prediksi_${new Date().toISOString().slice(0, 10)}.png`, title, [
+                { label: `Aktual (${unit})`, color: accentColor },
+                { label: 'Prediksi Hybrid', color: '#2dd4bf' },
+                ...(futureSeries.length > 0 ? [{ label: 'Prakiraan +30m', color: '#34d399', dashed: true }] : []),
+              ])
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+          >
+            <Download className="w-3 h-3" />
+            Unduh PNG
+          </button>
         </div>
       </div>
 
       <div className="relative">
         <svg
+          ref={svgRef}
           viewBox={`0 0 ${w} ${h}`}
           className="w-full h-72 cursor-crosshair select-none"
           onMouseLeave={() => setHoverTs(null)}
@@ -289,7 +408,8 @@ function TelemetryChart({
                 x={padL - 8}
                 y={toY(tv) + 4}
                 textAnchor="end"
-                className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]"
+                fill="#64748b"
+                style={{ fontFamily: 'monospace', fontSize: '10px' }}
               >
                 {tv.toFixed(2)}
               </text>
@@ -367,14 +487,15 @@ function TelemetryChart({
             </g>
           )}
 
-          <text x={padL} y={h - 10} className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]">
+          <text x={padL} y={h - 10} fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
             {formatAxis(minTs)}
           </text>
           <text
             x={w - padR}
             y={h - 10}
             textAnchor="end"
-            className="fill-slate-400 dark:fill-slate-500 font-mono text-[10px]"
+            fill="#64748b"
+            style={{ fontFamily: 'monospace', fontSize: '10px' }}
           >
             {formatAxis(maxTs)}
           </text>
@@ -401,12 +522,15 @@ export default function App() {
   const [futureRows, setFutureRows] = useState<PredRow[]>([]);
   const [modePrediksi, setModePrediksi] = useState<string>('-');
   const [versiModel, setVersiModel] = useState<string>('-');
+  const [raporTerakhir, setRaporTerakhir] = useState<RaporTerakhir | null>(null);
   const [sumberAktif, setSumberAktif] = useState<string>('Memuat Firebase...');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<ProjectFile>(PROJECT_FILES[0]);
   const [copiedName, setCopiedName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const testChartSvgRef = useRef<SVGSVGElement>(null);
+  const baselineBarSvgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -499,6 +623,7 @@ export default function App() {
           );
           setModePrediksi(predJson.aktif?.mode || predJson.rapor_terakhir?.mode || '-');
           setVersiModel(predJson.aktif?.versi || predJson.rapor_terakhir?.versi_aktif || '-');
+          setRaporTerakhir((predJson.rapor_terakhir as RaporTerakhir) || null);
         }
       }
       setSumberAktif('Firebase /device/history');
@@ -676,6 +801,120 @@ export default function App() {
     const a = document.createElement('a');
     a.href = url;
     a.download = `aktual_vs_hybrid_akurasi_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const testMetricsTable = useMemo<TestMetricRow[]>(() => {
+    if (raporTerakhir?.tabel_metrik_uji && raporTerakhir.tabel_metrik_uji.length > 0) {
+      return raporTerakhir.tabel_metrik_uji;
+    }
+    if (raporTerakhir?.mae_naif !== undefined) {
+      const maeN = raporTerakhir.mae_naif;
+      const rows: TestMetricRow[] = [
+        { Model: 'Baseline Naif', 'MAE (mg/L)': maeN, 'Perbaikan vs Naif (%)': 0 },
+      ];
+      if (raporTerakhir.mae_mentah_per_model) {
+        for (const [k, v] of Object.entries(raporTerakhir.mae_mentah_per_model)) {
+          rows.push({
+            Model: k,
+            'MAE (mg/L)': v,
+            'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
+          });
+        }
+      }
+      if (raporTerakhir.mae_model_mentah !== undefined) {
+        const v = raporTerakhir.mae_model_mentah;
+        rows.push({
+          Model: 'Rata-rata Mentah',
+          'MAE (mg/L)': v,
+          'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
+        });
+      }
+      if (raporTerakhir.mae_model_alpha !== undefined) {
+        const v = raporTerakhir.mae_model_alpha;
+        rows.push({
+          Model: 'Hybrid',
+          'MAE (mg/L)': v,
+          'Perbaikan vs Naif (%)': maeN > 0 ? Number(((1 - v / maeN) * 100).toFixed(2)) : null,
+        });
+      }
+      return rows;
+    }
+    return [];
+  }, [raporTerakhir]);
+
+  const testSeriesPoints = useMemo(() => {
+    if (raporTerakhir?.seri_uji_30m && raporTerakhir.seri_uji_30m.length > 0) {
+      return {
+        isTestSplit: true,
+        rows: raporTerakhir.seri_uji_30m.map((r, i) => ({
+          idx: i,
+          label: r.waktu_target_30m.slice(5, 16),
+          waktu: r.waktu_target_30m,
+          aktual: Number(r.aktual_mgl),
+          hybrid: Number(r.hybrid_mgl),
+          naif: r.baseline_naif_mgl !== null && r.baseline_naif_mgl !== undefined ? Number(r.baseline_naif_mgl) : null,
+          fedformer: r.FEDformer_mgl !== null && r.FEDformer_mgl !== undefined ? Number(r.FEDformer_mgl) : null,
+          dlinear: r.DLinear_mgl !== null && r.DLinear_mgl !== undefined ? Number(r.DLinear_mgl) : null,
+        })),
+      };
+    }
+    const matured = predRows
+      .filter((r) => r.menitKeDepan === 30 && r.aktual !== null)
+      .slice(-240);
+    return {
+      isTestSplit: false,
+      rows: matured.map((r, i) => ({
+        idx: i,
+        label: r.waktuTarget.slice(5, 16),
+        waktu: r.waktuTarget,
+        aktual: Number(r.aktual),
+        hybrid: Number(r.prediksi),
+        naif: Number(r.naif),
+        fedformer: null as number | null,
+        dlinear: null as number | null,
+      })),
+    };
+  }, [raporTerakhir, predRows]);
+
+  function downloadTestMetricsCsv() {
+    if (testMetricsTable.length === 0) return;
+    const cols = Object.keys(testMetricsTable[0]) as (keyof TestMetricRow)[];
+    const lines = [cols.join(',')];
+    for (const r of testMetricsTable) {
+      lines.push(cols.map((c) => (r[c] !== null && r[c] !== undefined ? String(r[c]) : '')).join(','));
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `tabel_metrik_uji_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function downloadTestSeriesCsv() {
+    if (testSeriesPoints.rows.length === 0) return;
+    const header = ['Waktu Target (WIB)', 'Aktual (mg/L)', 'Hybrid (mg/L)', 'Baseline Naif (mg/L)', 'FEDformer (mg/L)', 'DLinear (mg/L)'];
+    const lines = [header.join(',')];
+    for (const r of testSeriesPoints.rows) {
+      lines.push(
+        [
+          r.waktu,
+          r.aktual.toFixed(6),
+          r.hybrid.toFixed(6),
+          r.naif !== null ? r.naif.toFixed(6) : '',
+          r.fedformer !== null ? r.fedformer.toFixed(6) : '',
+          r.dlinear !== null ? r.dlinear.toFixed(6) : '',
+        ].join(',')
+      );
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hasil_uji_prediksi_30m_${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -1070,6 +1309,283 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                {(testSeriesPoints.rows.length > 0 || testMetricsTable.length > 0) && (
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-5 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                          Hasil Prediksi pada Data Uji (30 Menit ke Depan &amp; Perbandingan Baseline)
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {testSeriesPoints.isTestSplit
+                            ? `Evaluasi Data Uji dari rapor training terakhir (${raporTerakhir?.n_uji ?? testSeriesPoints.rows.length} window) dalam satuan asli mg/L setelah dikembalikan dari standardisasi.`
+                            : `Menampilkan perbandingan pasangan matang 30 menit terbaru (n=${testSeriesPoints.rows.length}) serta ringkasan metrik uji terhadap Baseline Naif. Jalankan latih_terus.py terbaru untuk mengisi penuh grafik per model (FEDformer, DLinear, Hybrid).`}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {testSeriesPoints.rows.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadSvgAsPng(
+                                  testChartSvgRef.current,
+                                  `hasil_uji_prediksi_vs_aktual_${new Date().toISOString().slice(0, 10)}.png`,
+                                  'Hasil Prediksi vs Aktual pada Data Uji (+30 Menit, mg/L)',
+                                  [
+                                    { label: 'Aktual (mg/L)', color: '#2563eb' },
+                                    { label: 'Hybrid', color: '#0d9488' },
+                                    { label: 'Baseline Naif', color: '#d97706', dashed: true },
+                                    ...(testSeriesPoints.rows.some((r) => r.fedformer !== null)
+                                      ? [{ label: 'FEDformer', color: '#3b82f6', dashed: true }]
+                                      : []),
+                                    ...(testSeriesPoints.rows.some((r) => r.dlinear !== null)
+                                      ? [{ label: 'DLinear', color: '#7c3aed', dashed: true }]
+                                      : []),
+                                  ]
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-cyan-600 rounded hover:bg-cyan-500 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Unduh Grafik Uji (PNG)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={downloadTestSeriesCsv}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Unduh Seri Uji (CSV)
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {testSeriesPoints.rows.length > 1 && (() => {
+                      const rows = testSeriesPoints.rows;
+                      const w = 960;
+                      const h = 290;
+                      const pL = 56;
+                      const pR = 20;
+                      const pT = 18;
+                      const pB = 34;
+                      const allV: number[] = [];
+                      for (const r of rows) {
+                        allV.push(r.aktual, r.hybrid);
+                        if (r.naif !== null) allV.push(r.naif);
+                        if (r.fedformer !== null) allV.push(r.fedformer);
+                        if (r.dlinear !== null) allV.push(r.dlinear);
+                      }
+                      const rawMin = Math.min(...allV);
+                      const rawMax = Math.max(...allV);
+                      const span = Math.max(0.02, rawMax - rawMin);
+                      const minV = Math.max(0, rawMin - span * 0.08);
+                      const maxV = rawMax + span * 0.12;
+                      const toX = (i: number) => pL + (i / Math.max(rows.length - 1, 1)) * (w - pL - pR);
+                      const toY = (v: number) => pT + (1 - (v - minV) / (maxV - minV)) * (h - pT - pB);
+                      const makePath = (vals: (number | null)[]) =>
+                        vals
+                          .map((v, i) => (v === null ? '' : `${i === 0 || vals[i - 1] === null ? 'M' : 'L'} ${toX(i).toFixed(1)} ${toY(v).toFixed(1)}`))
+                          .filter(Boolean)
+                          .join(' ');
+                      const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minV + t * (maxV - minV));
+                      return (
+                        <div className="space-y-2">
+                          <svg ref={testChartSvgRef} viewBox={`0 0 ${w} ${h}`} className="w-full h-72">
+                            {yTicks.map((tv, idx) => (
+                              <g key={idx}>
+                                <line x1={pL} x2={w - pR} y1={toY(tv)} y2={toY(tv)} stroke={isDark ? '#1e293b' : '#e2e8f0'} strokeWidth="1" />
+                                <text x={pL - 8} y={toY(tv) + 4} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                  {tv.toFixed(3)}
+                                </text>
+                              </g>
+                            ))}
+                            {rows.some((r) => r.naif !== null) && (
+                              <path d={makePath(rows.map((r) => r.naif))} fill="none" stroke="#d97706" strokeWidth="1.5" strokeDasharray="3 3" />
+                            )}
+                            {rows.some((r) => r.fedformer !== null) && (
+                              <path d={makePath(rows.map((r) => r.fedformer))} fill="none" stroke="#3b82f6" strokeWidth="1.4" strokeDasharray="5 3" />
+                            )}
+                            {rows.some((r) => r.dlinear !== null) && (
+                              <path d={makePath(rows.map((r) => r.dlinear))} fill="none" stroke="#7c3aed" strokeWidth="1.4" strokeDasharray="6 2 2 2" />
+                            )}
+                            <path d={makePath(rows.map((r) => r.hybrid))} fill="none" stroke="#0d9488" strokeWidth="2.1" />
+                            <path d={makePath(rows.map((r) => r.aktual))} fill="none" stroke="#2563eb" strokeWidth="2.2" />
+                            <text x={pL} y={h - 10} fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                              {rows[0].label}
+                            </text>
+                            <text x={w - pR} y={h - 10} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                              {rows[rows.length - 1].label}
+                            </text>
+                          </svg>
+                        </div>
+                      );
+                    })()}
+
+                    {testMetricsTable.length > 0 && (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Tabel Metrik Evaluasi &amp; Perbandingan Baseline (Satuan Asli mg/L)
+                          </h4>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadSvgAsPng(
+                                  baselineBarSvgRef.current,
+                                  `perbandingan_baseline_${new Date().toISOString().slice(0, 10)}.png`,
+                                  'Perbandingan MAE & RMSE dengan Baseline (Data Uji, mg/L)',
+                                  [
+                                    { label: 'MAE (mg/L)', color: '#0d9488' },
+                                    { label: 'RMSE (mg/L)', color: '#2563eb' },
+                                  ]
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-cyan-600 rounded hover:bg-cyan-500 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Unduh Grafik Baseline (PNG)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={downloadTestMetricsCsv}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              Unduh Tabel Metrik (CSV)
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded">
+                          <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
+                            <thead className="bg-slate-100 dark:bg-[#111827] text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                              <tr>
+                                <th className="px-3 py-2 font-semibold">Model</th>
+                                <th className="px-3 py-2 font-semibold text-right">MAE (mg/L)</th>
+                                <th className="px-3 py-2 font-semibold text-right">MSE</th>
+                                <th className="px-3 py-2 font-semibold text-right">RMSE (mg/L)</th>
+                                <th className="px-3 py-2 font-semibold text-right">MAPE (%)</th>
+                                <th className="px-3 py-2 font-semibold text-right">R²</th>
+                                <th className="px-3 py-2 font-semibold text-right">vs Naif (%)</th>
+                                <th className="px-3 py-2 font-semibold text-right">MAE +30m</th>
+                                <th className="px-3 py-2 font-semibold text-right">RMSE +30m</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80 text-slate-800 dark:text-slate-200">
+                              {testMetricsTable.map((row) => (
+                                <tr key={row.Model} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                  <td className="px-3 py-2 font-semibold whitespace-nowrap">{row.Model}</td>
+                                  <td className="px-3 py-2 text-right">{row['MAE (mg/L)'].toFixed(4)}</td>
+                                  <td className="px-3 py-2 text-right">{row.MSE !== null && row.MSE !== undefined ? row.MSE.toFixed(6) : '-'}</td>
+                                  <td className="px-3 py-2 text-right">{row['RMSE (mg/L)'] !== null && row['RMSE (mg/L)'] !== undefined ? row['RMSE (mg/L)'].toFixed(4) : '-'}</td>
+                                  <td className="px-3 py-2 text-right">{row['MAPE (%)'] !== null && row['MAPE (%)'] !== undefined ? `${row['MAPE (%)'].toFixed(2)}%` : '-'}</td>
+                                  <td className="px-3 py-2 text-right">{row.R2 !== null && row.R2 !== undefined ? row.R2.toFixed(4) : '-'}</td>
+                                  <td className="px-3 py-2 text-right">
+                                    {row['Perbaikan vs Naif (%)'] !== null && row['Perbaikan vs Naif (%)'] !== undefined
+                                      ? `${row['Perbaikan vs Naif (%)'] >= 0 ? '+' : ''}${row['Perbaikan vs Naif (%)'].toFixed(1)}%`
+                                      : '-'}
+                                  </td>
+                                  <td className="px-3 py-2 text-right">{row['MAE +30m (mg/L)'] !== null && row['MAE +30m (mg/L)'] !== undefined ? row['MAE +30m (mg/L)'].toFixed(4) : '-'}</td>
+                                  <td className="px-3 py-2 text-right">{row['RMSE +30m (mg/L)'] !== null && row['RMSE +30m (mg/L)'] !== undefined ? row['RMSE +30m (mg/L)'].toFixed(4) : '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {(() => {
+                          const w = 960;
+                          const h = 230;
+                          const pL = 56;
+                          const pR = 24;
+                          const pT = 22;
+                          const pB = 46;
+                          const maxVal = Math.max(
+                            0.01,
+                            ...testMetricsTable.map((r) => Math.max(r['MAE (mg/L)'], r['RMSE (mg/L)'] ?? 0))
+                          ) * 1.18;
+                          const n = testMetricsTable.length;
+                          const groupW = (w - pL - pR) / Math.max(n, 1);
+                          const hasRmse = testMetricsTable.some((r) => r['RMSE (mg/L)'] !== null && r['RMSE (mg/L)'] !== undefined);
+                          const barW = Math.min(44, groupW * (hasRmse ? 0.3 : 0.45));
+                          const toY = (v: number) => pT + (1 - v / maxVal) * (h - pT - pB);
+                          const baseY = h - pB;
+                          return (
+                            <svg ref={baselineBarSvgRef} viewBox={`0 0 ${w} ${h}`} className="w-full h-56">
+                              {[0, 0.25, 0.5, 0.75, 1].map((t, idx) => {
+                                const tv = t * maxVal;
+                                return (
+                                  <g key={idx}>
+                                    <line x1={pL} x2={w - pR} y1={toY(tv)} y2={toY(tv)} stroke={isDark ? '#1e293b' : '#e2e8f0'} strokeWidth="1" />
+                                    <text x={pL - 8} y={toY(tv) + 4} textAnchor="end" fill="#64748b" style={{ fontFamily: 'monospace', fontSize: '10px' }}>
+                                      {tv.toFixed(4)}
+                                    </text>
+                                  </g>
+                                );
+                              })}
+                              {testMetricsTable.map((r, i) => {
+                                const cx = pL + (i + 0.5) * groupW;
+                                const maeH = baseY - toY(r['MAE (mg/L)']);
+                                const rmseVal = r['RMSE (mg/L)'];
+                                const rmseH = rmseVal !== null && rmseVal !== undefined ? baseY - toY(rmseVal) : 0;
+                                return (
+                                  <g key={r.Model}>
+                                    <rect
+                                      x={hasRmse ? cx - barW - 2 : cx - barW / 2}
+                                      y={toY(r['MAE (mg/L)'])}
+                                      width={barW}
+                                      height={Math.max(1, maeH)}
+                                      fill="#0d9488"
+                                      rx="2"
+                                    />
+                                    <text
+                                      x={hasRmse ? cx - barW / 2 - 2 : cx}
+                                      y={toY(r['MAE (mg/L)']) - 4}
+                                      textAnchor="middle"
+                                      fill="#0d9488"
+                                      style={{ fontFamily: 'monospace', fontSize: '9px' }}
+                                    >
+                                      {r['MAE (mg/L)'].toFixed(4)}
+                                    </text>
+                                    {hasRmse && rmseVal !== null && rmseVal !== undefined && (
+                                      <>
+                                        <rect
+                                          x={cx + 2}
+                                          y={toY(rmseVal)}
+                                          width={barW}
+                                          height={Math.max(1, rmseH)}
+                                          fill="#2563eb"
+                                          rx="2"
+                                        />
+                                        <text
+                                          x={cx + barW / 2 + 2}
+                                          y={toY(rmseVal) - 4}
+                                          textAnchor="middle"
+                                          fill="#3b82f6"
+                                          style={{ fontFamily: 'monospace', fontSize: '9px' }}
+                                        >
+                                          {rmseVal.toFixed(4)}
+                                        </text>
+                                      </>
+                                    )}
+                                    <text x={cx} y={h - 14} textAnchor="middle" fill="#64748b" style={{ fontFamily: 'sans-serif', fontSize: '10px' }}>
+                                      {r.Model}
+                                    </text>
+                                  </g>
+                                );
+                              })}
+                            </svg>
+                          );
+                        })()}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
                   <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">

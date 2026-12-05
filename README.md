@@ -54,6 +54,26 @@ Seluruh skrip dijalankan dari dalam folder `Time-Series-Library`.
 
 ---
 
+### 3B. Konfigurasi Notifikasi Bot Telegram (Opsional)
+
+Untuk menerima peringatan otomatis di Telegram saat kadar NH3 aktual atau prakiraan 30 menit ke depan memasuki zona **Waspada** (`>= 0.05 mg/L`) atau **Bahaya** (`>= 0.20 mg/L`):
+
+1. Buat bot baru lewat `@BotFather` di Telegram untuk mendapatkan `TELEGRAM_BOT_TOKEN`, lalu kirim pesan `/start` ke bot Anda.
+2. Cek ID chat Anda lewat `@userinfobot` untuk mendapatkan `TELEGRAM_CHAT_ID`.
+3. Tambahkan ke berkas `.env` (dan ke bagian `[telegram]` pada Secrets Streamlit Cloud bila ingin tombol tes online):
+   ```env
+   TELEGRAM_AKTIF="1"
+   TELEGRAM_BOT_TOKEN="ISI_TOKEN_BOT_ANDA"
+   TELEGRAM_CHAT_ID="ISI_CHAT_ID_ANDA"
+   TELEGRAM_JEDA_MENIT="30"
+   ```
+4. Uji koneksi langsung dari terminal:
+   ```bat
+   python predict_loop.py --uji-telegram
+   ```
+
+---
+
 ## 4. Cara Menjalankan di Windows
 
 ### Cara Cepat (Otomatis 3 Jendela)

@@ -93,3 +93,50 @@ MAKS_UMUR_LOOP_MENIT = int(os.environ.get("MAKS_UMUR_LOOP_MENIT", "10"))
 AUTO_RETRAIN_JAM = float(os.environ.get("AUTO_RETRAIN_JAM", "6"))
 MIN_PASANGAN_MAE_6J = int(os.environ.get("MIN_PASANGAN_MAE_6J", "24"))
 MIN_EVENT_GANTI_AIR = int(os.environ.get("MIN_EVENT_GANTI_AIR", "3"))
+
+# --- Notifikasi Bot Telegram (opsional, diisi lewat .env atau Secrets) ---
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_AKTIF = os.environ.get("TELEGRAM_AKTIF", "1").strip().lower() not in ("0", "false", "no")
+TELEGRAM_JEDA_MENIT = float(os.environ.get("TELEGRAM_JEDA_MENIT", "30"))
+
+
+def kirim_telegram(pesan: str, bot_token: str = "", chat_id: str = "", timeout: int = 10):
+    """Kirim pesan teks ke satu atau lebih chat_id Telegram via Bot API HTTPS.
+    Return (ok: bool, keterangan: str). Tidak pernah mencatat token bot ke pesan error."""
+    import json as _json
+    import urllib.error as _uerr
+    import urllib.request as _ureq
+
+    tok = (bot_token or TELEGRAM_BOT_TOKEN or "").strip()
+    cids_raw = (chat_id or TELEGRAM_CHAT_ID or "").strip()
+    if not tok or not cids_raw:
+        return False, "TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID belum diisi."
+
+    daftar_cid = [c.strip() for c in cids_raw.split(",") if c.strip()]
+    if not daftar_cid:
+        return False, "TELEGRAM_CHAT_ID kosong."
+
+    url = f"https://api.telegram.org/bot{tok}/sendMessage"
+    sukses = 0
+    err_terakhir = ""
+    for cid in daftar_cid:
+        payload = _json.dumps({"chat_id": cid, "text": str(pesan), "parse_mode": "HTML"}).encode("utf-8")
+        req = _ureq.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with _ureq.urlopen(req, timeout=timeout) as resp:
+                if 200 <= resp.status < 300:
+                    sukses += 1
+        except _uerr.HTTPError as e:
+            err_terakhir = f"HTTP {e.code}"
+        except _uerr.URLError:
+            err_terakhir = "Gagal terhubung ke server Telegram"
+        except Exception as e:
+            err_terakhir = type(e).__name__
+
+    if sukses == len(daftar_cid):
+        return True, f"Terkirim ke {sukses} chat Telegram."
+    if sukses > 0:
+        return True, f"Terkirim ke {sukses}/{len(daftar_cid)} chat ({err_terakhir})."
+    return False, f"Gagal mengirim ke Telegram ({err_terakhir or 'error tidak diketahui'})."
+

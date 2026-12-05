@@ -8,6 +8,7 @@ Aturan desain:
     dan hasil prakiraan + status artefak dari Firebase RTDB (`/prediksi_live`) bila lokal tidak tersedia.
   - Auto-refresh setiap 1 menit, berbahasa Indonesia, dan nyaman dibuka di HP.
 """
+import io
 import json
 import os
 import shutil
@@ -59,6 +60,129 @@ def _baca_csv_aman(path: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _baca_bytes_aman(path: str) -> Optional[bytes]:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _render_png_uji_dari_seri(df_seri: pd.DataFrame, df_metrik: pd.DataFrame) -> Optional[bytes]:
+    if df_seri.empty or "aktual_mgl" not in df_seri.columns:
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.dates as mdates
+        import matplotlib.pyplot as plt
+
+        ts = pd.to_datetime(df_seri["waktu_target_30m"], errors="coerce")
+        fig, (ax1, ax2) = plt.subplots(
+            2, 1, figsize=(11.5, 6.8), sharex=True, gridspec_kw={"height_ratios": [2.3, 1.0]}
+        )
+        ax1.plot(ts, df_seri["aktual_mgl"], color="#0f172a", linewidth=2.1, label="Aktual (mg/L)")
+        if "hybrid_mgl" in df_seri:
+            ax1.plot(ts, df_seri["hybrid_mgl"], color="#0d9488", linewidth=2.0, label="Hybrid (FEDformer+DLinear+Naif)")
+        if "FEDformer_mgl" in df_seri:
+            ax1.plot(ts, df_seri["FEDformer_mgl"], color="#2563eb", linewidth=1.2, alpha=0.75, linestyle="--", label="FEDformer")
+        if "DLinear_mgl" in df_seri:
+            ax1.plot(ts, df_seri["DLinear_mgl"], color="#7c3aed", linewidth=1.2, alpha=0.75, linestyle="-.", label="DLinear")
+        if "baseline_naif_mgl" in df_seri:
+            ax1.plot(ts, df_seri["baseline_naif_mgl"], color="#d97706", linewidth=1.3, alpha=0.85, linestyle=":", label="Baseline Naif")
+        subjudul = f"Hasil Prediksi pada Data Uji (Horizon +30 Menit, n={len(df_seri)} window)"
+        if not df_metrik.empty and "Model" in df_metrik.columns:
+            hyb = df_metrik[df_metrik["Model"] == "Hybrid"]
+            naf = df_metrik[df_metrik["Model"] == "Baseline Naif"]
+            if not hyb.empty and not naf.empty:
+                r2v = hyb.iloc[0].get("R2 +30m")
+                r2s = f"{float(r2v):.4f}" if pd.notna(r2v) else "-"
+                subjudul += (
+                    f"\nHybrid (+30m): MAE={float(hyb.iloc[0]['MAE +30m (mg/L)']):.4f} mg/L, "
+                    f"RMSE={float(hyb.iloc[0]['RMSE +30m (mg/L)']):.4f} mg/L, R²={r2s} | "
+                    f"Baseline Naif: MAE={float(naf.iloc[0]['MAE +30m (mg/L)']):.4f} mg/L"
+                )
+        ax1.set_title(subjudul, fontsize=10.5, fontweight="bold")
+        ax1.set_ylabel("Kadar NH3 (mg/L)")
+        ax1.grid(True, linestyle=":", alpha=0.5)
+        ax1.legend(loc="best", ncol=3, fontsize=8.5)
+
+        if "galat_hybrid_mgl" in df_seri:
+            ax2.plot(ts, df_seri["galat_hybrid_mgl"], color="#0d9488", linewidth=1.5, label="Galat |Hybrid - Aktual|")
+        if "galat_naif_mgl" in df_seri:
+            ax2.plot(ts, df_seri["galat_naif_mgl"], color="#d97706", linewidth=1.3, linestyle=":", label="Galat |Naif - Aktual|")
+        ax2.set_ylabel("Galat Absolut (mg/L)")
+        ax2.set_xlabel("Waktu Target (WIB)")
+        ax2.grid(True, linestyle=":", alpha=0.5)
+        ax2.legend(loc="best", fontsize=8.5)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d-%m %H:%M"))
+        fig.autofmt_xdate(rotation=25)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=180, facecolor="white")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _render_png_baseline_dari_df(df_metrik: pd.DataFrame, df_horizon: pd.DataFrame) -> Optional[bytes]:
+    if df_metrik.empty or "Model" not in df_metrik.columns:
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        has_h = not df_horizon.empty and "Horizon (menit)" in df_horizon.columns
+        if has_h:
+            fig, (bx1, bx2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+        else:
+            fig, bx1 = plt.subplots(1, 1, figsize=(7.6, 4.6))
+            bx2 = None
+
+        labels_b = list(df_metrik["Model"])
+        x_pos = np.arange(len(labels_b))
+        has_rmse = "RMSE (mg/L)" in df_metrik.columns and df_metrik["RMSE (mg/L)"].notna().any()
+        if has_rmse:
+            lebar = 0.36
+            b1 = bx1.bar(x_pos - lebar / 2, df_metrik["MAE (mg/L)"], width=lebar, color="#0d9488", label="MAE (mg/L)")
+            b2 = bx1.bar(x_pos + lebar / 2, df_metrik["RMSE (mg/L)"].fillna(0), width=lebar, color="#2563eb", label="RMSE (mg/L)")
+            bars_all = list(b1) + list(b2)
+        else:
+            b1 = bx1.bar(x_pos, df_metrik["MAE (mg/L)"], width=0.5, color="#0d9488", label="MAE (mg/L)")
+            bars_all = list(b1)
+        for b in bars_all:
+            v = b.get_height()
+            bx1.text(b.get_x() + b.get_width() / 2, v, f"{v:.4f}", ha="center", va="bottom", fontsize=7.5)
+        bx1.set_xticks(x_pos)
+        bx1.set_xticklabels(labels_b, rotation=20, ha="right", fontsize=8.5)
+        bx1.set_ylabel("Galat dalam Satuan Asli (mg/L)")
+        bx1.set_title("Perbandingan Metrik dengan Baseline (Data Uji)", fontsize=10, fontweight="bold")
+        bx1.grid(True, axis="y", linestyle=":", alpha=0.5)
+        bx1.legend(fontsize=8.5)
+
+        if bx2 is not None:
+            for mdl in df_horizon["Model"].unique():
+                sub_h = df_horizon[df_horizon["Model"] == mdl]
+                bx2.plot(sub_h["Horizon (menit)"], sub_h["MAE (mg/L)"], marker="o", linewidth=1.8, markersize=4.5, label=mdl)
+            bx2.set_xlabel("Horizon Prediksi (Menit ke Depan)")
+            bx2.set_ylabel("MAE (mg/L)")
+            bx2.set_title("MAE per Horizon (+5 s/d +30 Menit)", fontsize=10, fontweight="bold")
+            bx2.grid(True, linestyle=":", alpha=0.5)
+            bx2.legend(fontsize=8)
+
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=180, facecolor="white")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def _zona_nh3(nilai: Optional[float]) -> Tuple[str, str]:
     if nilai is None or pd.isna(nilai):
         return "Tidak Ada Data", "off"
@@ -106,6 +230,19 @@ def _ambil_fb_secrets_cfg() -> Dict[str, Any]:
     except Exception:
         pass
     return {}
+
+
+def _ambil_kredensial_telegram() -> Tuple[str, str]:
+    tok = config.TELEGRAM_BOT_TOKEN
+    cid = config.TELEGRAM_CHAT_ID
+    try:
+        if "telegram" in st.secrets:
+            tg_sec = dict(st.secrets["telegram"])
+            tok = str(tg_sec.get("bot_token") or tok or "").strip()
+            cid = str(tg_sec.get("chat_id") or cid or "").strip()
+    except Exception:
+        pass
+    return tok, cid
 
 
 def _ambil_rtdb_json(db_url: str, path: str) -> Any:
@@ -237,6 +374,7 @@ def muat_data_cloud() -> Dict[str, Any]:
             else:
                 df_terbaru[col] = np.nan
 
+    rapor_cloud = pred_node.get("rapor_terakhir") or {}
     return dict(
         sumber="cloud",
         aktual=df_aktual,
@@ -249,6 +387,14 @@ def muat_data_cloud() -> Dict[str, Any]:
         status_training=pred_node.get("status_training"),
         riwayat_training=pd.DataFrame(pred_node.get("riwayat_training") or []),
         rapor_evaluasi=pd.DataFrame(pred_node.get("rapor_evaluasi") or []),
+        tabel_metrik_uji=pd.DataFrame(rapor_cloud.get("tabel_metrik_uji") or []),
+        tabel_horizon_uji=pd.DataFrame(rapor_cloud.get("metrik_per_horizon_uji") or []),
+        hasil_uji_prediksi=pd.DataFrame(rapor_cloud.get("seri_uji_30m") or []),
+        png_uji=None,
+        png_baseline=None,
+        png_loss=None,
+        png_loss_fed=None,
+        riwayat_loss=pd.DataFrame(),
         meta_aktif=None,
     )
 
@@ -312,6 +458,17 @@ def muat_data_lokal() -> Dict[str, Any]:
             }
         )
 
+    rapor_lokal = _baca_json(os.path.join(art_dir, "rapor_terakhir.json"))
+    tbl_uji_csv = _baca_csv_aman(os.path.join(art_dir, "tabel_metrik_uji.csv"))
+    if tbl_uji_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("tabel_metrik_uji"):
+        tbl_uji_csv = pd.DataFrame(rapor_lokal["tabel_metrik_uji"])
+    tbl_hor_csv = _baca_csv_aman(os.path.join(art_dir, "tabel_metrik_horizon_uji.csv"))
+    if tbl_hor_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("metrik_per_horizon_uji"):
+        tbl_hor_csv = pd.DataFrame(rapor_lokal["metrik_per_horizon_uji"])
+    seri_uji_csv = _baca_csv_aman(os.path.join(art_dir, "hasil_uji_prediksi.csv"))
+    if seri_uji_csv.empty and isinstance(rapor_lokal, dict) and rapor_lokal.get("seri_uji_30m"):
+        seri_uji_csv = pd.DataFrame(rapor_lokal["seri_uji_30m"])
+
     return dict(
         sumber="lokal",
         aktual=df_aktual,
@@ -321,10 +478,18 @@ def muat_data_lokal() -> Dict[str, Any]:
         status_loop=status_loop,
         aktif=aktif,
         meta_aktif=meta_aktif,
-        rapor=_baca_json(os.path.join(art_dir, "rapor_terakhir.json")),
+        rapor=rapor_lokal,
         status_training=_baca_json(os.path.join(art_dir, "status_training.json")),
         riwayat_training=_baca_csv_aman(os.path.join(art_dir, "riwayat_training.csv")),
         rapor_evaluasi=_baca_csv_aman(os.path.join(art_dir, "rapor_evaluasi.csv")),
+        tabel_metrik_uji=tbl_uji_csv,
+        tabel_horizon_uji=tbl_hor_csv,
+        hasil_uji_prediksi=seri_uji_csv,
+        png_uji=_baca_bytes_aman(os.path.join(art_dir, "hasil_uji_prediksi_vs_aktual.png")),
+        png_baseline=_baca_bytes_aman(os.path.join(art_dir, "perbandingan_baseline_uji.png")),
+        png_loss=_baca_bytes_aman(os.path.join(art_dir, "kurva_loss.png")),
+        png_loss_fed=_baca_bytes_aman(os.path.join(art_dir, "kurva_loss_fedformer.png")),
+        riwayat_loss=_baca_csv_aman(os.path.join(art_dir, "riwayat_loss.csv")),
     )
 
 
@@ -955,8 +1120,197 @@ def main() -> None:
         )
         st.dataframe(rap_tampil, use_container_width=True)
 
+    # =================== 5B. HASIL PREDIKSI PADA DATA UJI (UNTUK SKRIPSI & UNDUH) ===================
+    st.subheader("Hasil Prediksi pada Data Uji (30 Menit ke Depan & Perbandingan Baseline)")
+    df_metrik_uji = data.get("tabel_metrik_uji") if isinstance(data.get("tabel_metrik_uji"), pd.DataFrame) else pd.DataFrame()
+    df_hor_uji = data.get("tabel_horizon_uji") if isinstance(data.get("tabel_horizon_uji"), pd.DataFrame) else pd.DataFrame()
+    df_seri_uji = data.get("hasil_uji_prediksi") if isinstance(data.get("hasil_uji_prediksi"), pd.DataFrame) else pd.DataFrame()
+
+    # Fallback bila rapor_terakhir berasal dari versi training lama (hanya punya mae_naif, mae_mentah_per_model, mae_model_alpha)
+    if df_metrik_uji.empty and isinstance(rapor, dict) and rapor.get("mae_naif") is not None:
+        mae_n_fb = float(rapor["mae_naif"])
+        baris_fb = [{"Model": "Baseline Naif", "MAE (mg/L)": round(mae_n_fb, 6), "Perbaikan vs Naif (%)": 0.0}]
+        if isinstance(rapor.get("mae_mentah_per_model"), dict):
+            for k_m, v_m in rapor["mae_mentah_per_model"].items():
+                v_f = float(v_m)
+                baris_fb.append({
+                    "Model": k_m,
+                    "MAE (mg/L)": round(v_f, 6),
+                    "Perbaikan vs Naif (%)": round((1.0 - v_f / mae_n_fb) * 100.0, 2) if mae_n_fb > 0 else None,
+                })
+        if rapor.get("mae_model_mentah") is not None:
+            v_rm = float(rapor["mae_model_mentah"])
+            baris_fb.append({
+                "Model": "Rata-rata Mentah",
+                "MAE (mg/L)": round(v_rm, 6),
+                "Perbaikan vs Naif (%)": round((1.0 - v_rm / mae_n_fb) * 100.0, 2) if mae_n_fb > 0 else None,
+            })
+        if rapor.get("mae_model_alpha") is not None:
+            v_hy = float(rapor["mae_model_alpha"])
+            baris_fb.append({
+                "Model": "Hybrid",
+                "MAE (mg/L)": round(v_hy, 6),
+                "Perbaikan vs Naif (%)": round((1.0 - v_hy / mae_n_fb) * 100.0, 2) if mae_n_fb > 0 else None,
+            })
+        df_metrik_uji = pd.DataFrame(baris_fb)
+
+    if not df_seri_uji.empty and {"waktu_target_30m", "aktual_mgl"}.issubset(df_seri_uji.columns):
+        df_seri_plot = df_seri_uji.copy()
+        df_seri_plot["_ts"] = pd.to_datetime(df_seri_plot["waktu_target_30m"], errors="coerce")
+        fig_uji = go.Figure()
+        fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["aktual_mgl"], mode="lines", name="Aktual (mg/L)", line=dict(color="#60a5fa", width=2.4)))
+        if "hybrid_mgl" in df_seri_plot:
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["hybrid_mgl"], mode="lines", name="Hybrid", line=dict(color="#14b8a6", width=2.2)))
+        if "FEDformer_mgl" in df_seri_plot:
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["FEDformer_mgl"], mode="lines", name="FEDformer", line=dict(color="#3b82f6", width=1.4, dash="dash")))
+        if "DLinear_mgl" in df_seri_plot:
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["DLinear_mgl"], mode="lines", name="DLinear", line=dict(color="#a855f7", width=1.4, dash="dashdot")))
+        if "baseline_naif_mgl" in df_seri_plot:
+            fig_uji.add_trace(go.Scatter(x=df_seri_plot["_ts"], y=df_seri_plot["baseline_naif_mgl"], mode="lines", name="Baseline Naif", line=dict(color="#f59e0b", width=1.5, dash="dot")))
+        fig_uji.update_layout(
+            height=400,
+            margin=dict(l=10, r=10, t=40, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            xaxis_title="Waktu Target +30 Menit (WIB)",
+            yaxis_title="Kadar NH3 (mg/L)",
+            hovermode="x unified",
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig_uji, use_container_width=True)
+
+        png_uji_bytes = data.get("png_uji") or _render_png_uji_dari_seri(df_seri_uji, df_metrik_uji)
+        dl_u1, dl_u2 = st.columns(2)
+        if png_uji_bytes:
+            dl_u1.download_button(
+                label="Unduh Grafik Prediksi vs Aktual Data Uji (PNG)",
+                data=png_uji_bytes,
+                file_name=f"hasil_uji_prediksi_vs_aktual_{sekarang_lokal():%Y%m%d_%H%M}.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        dl_u2.download_button(
+            label="Unduh Data Prediksi Uji +30m (CSV)",
+            data=df_seri_uji.to_csv(index=False).encode("utf-8"),
+            file_name=f"hasil_uji_prediksi_{sekarang_lokal():%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    else:
+        st.info(
+            "Grafik deret waktu Data Uji akan tampil di sini setelah Anda menjalankan `latih_terus.py` terbaru "
+            "(menghasilkan `artifacts/hasil_uji_prediksi_vs_aktual.png` dan menyinkronkannya ke `rapor_terakhir.json`)."
+        )
+
+    if not df_metrik_uji.empty:
+        st.markdown("**Tabel Metrik & Perbandingan Baseline pada Data Uji (Satuan Asli mg/L)**")
+        st.dataframe(df_metrik_uji, use_container_width=True, hide_index=True)
+
+        fig_base = go.Figure()
+        fig_base.add_trace(go.Bar(name="MAE (mg/L)", x=df_metrik_uji["Model"], y=df_metrik_uji["MAE (mg/L)"], marker_color="#14b8a6"))
+        if "RMSE (mg/L)" in df_metrik_uji.columns and df_metrik_uji["RMSE (mg/L)"].notna().any():
+            fig_base.add_trace(go.Bar(name="RMSE (mg/L)", x=df_metrik_uji["Model"], y=df_metrik_uji["RMSE (mg/L)"], marker_color="#3b82f6"))
+        fig_base.update_layout(
+            barmode="group",
+            height=340,
+            margin=dict(l=10, r=10, t=35, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            yaxis_title="Galat dalam Satuan Asli (mg/L)",
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig_base, use_container_width=True)
+
+        png_base_bytes = data.get("png_baseline") or _render_png_baseline_dari_df(df_metrik_uji, df_hor_uji)
+        dl_b1, dl_b2 = st.columns(2)
+        if png_base_bytes:
+            dl_b1.download_button(
+                label="Unduh Grafik Perbandingan Baseline (PNG)",
+                data=png_base_bytes,
+                file_name=f"perbandingan_baseline_uji_{sekarang_lokal():%Y%m%d_%H%M}.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        dl_b2.download_button(
+            label="Unduh Tabel Metrik Uji (CSV)",
+            data=df_metrik_uji.to_csv(index=False).encode("utf-8"),
+            file_name=f"tabel_metrik_uji_{sekarang_lokal():%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    if data.get("png_loss") or data.get("png_loss_fed"):
+        st.markdown("**Kurva Loss Latih & Validasi**")
+        kl1, kl2 = st.columns(2)
+        if data.get("png_loss"):
+            kl1.image(data["png_loss"], caption="Kurva Loss Gabungan (FEDformer & DLinear)", use_container_width=True)
+            kl1.download_button(
+                label="Unduh Kurva Loss Gabungan (PNG)",
+                data=data["png_loss"],
+                file_name="kurva_loss.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        if data.get("png_loss_fed"):
+            kl2.image(data["png_loss_fed"], caption="Kurva Loss FEDformer", use_container_width=True)
+            kl2.download_button(
+                label="Unduh Kurva Loss FEDformer (PNG)",
+                data=data["png_loss_fed"],
+                file_name="kurva_loss_fedformer.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+
     # =================== 6. KONTROL & UNDUH RIWAYAT ===================
     st.subheader("Kontrol Sistem & Data")
+
+    tg_tok, tg_cid = _ambil_kredensial_telegram()
+    with st.expander("Notifikasi Bot Telegram", expanded=False):
+        if tg_tok and tg_cid and config.TELEGRAM_AKTIF:
+            st.success(
+                f"Bot Telegram **terhubung** (pengiriman otomatis berjalan di `predict_loop.py` saat NH3 aktual atau "
+                f"prakiraan +30 menit melewati batas Waspada/Bahaya dengan jeda {config.TELEGRAM_JEDA_MENIT:.0f} menit)."
+            )
+            tg1, tg2 = st.columns(2)
+            if tg1.button("Kirim Tes Notifikasi Telegram", use_container_width=True):
+                ok_tg, ket_tg = config.kirim_telegram(
+                    f"✅ <b>Tes Notifikasi Dashboard Pemantau Amonia</b>\n"
+                    f"Dikirim pada {sekarang_lokal():%Y-%m-%d %H:%M:%S} WIB.",
+                    bot_token=tg_tok,
+                    chat_id=tg_cid,
+                )
+                if ok_tg:
+                    st.success(ket_tg)
+                else:
+                    st.error(ket_tg)
+            if tg2.button("Kirim Status Kolam Saat Ini ke Telegram", use_container_width=True):
+                nh3_str = f"{nh3_terakhir:.4f} mg/L" if nh3_terakhir is not None else "-"
+                w_str = f"{waktu_terakhir:%Y-%m-%d %H:%M} WIB" if waktu_terakhir is not None else "-"
+                p30_str = "-"
+                if not df_terbaru_30.empty:
+                    p30_val = float(df_terbaru_30["prediksi"].iloc[-1])
+                    p30_str = f"{p30_val:.4f} mg/L"
+                ok_tg, ket_tg = config.kirim_telegram(
+                    f"🐟 <b>Laporan Status Kolam Nila ({zona_label})</b>\n"
+                    f"Waktu data: {w_str}\n"
+                    f"• NH3 Aktual: <b>{nh3_str}</b>\n"
+                    f"• Prakiraan +30 mnt: <b>{p30_str}</b>\n"
+                    f"• Status Sistem: {status_sys}",
+                    bot_token=tg_tok,
+                    chat_id=tg_cid,
+                )
+                if ok_tg:
+                    st.success(ket_tg)
+                else:
+                    st.error(ket_tg)
+        else:
+            st.info(
+                "Bot Telegram belum dikonfigurasi. Isi `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID` di `.env` "
+                "(atau bagian `[telegram]` di Secrets Streamlit Cloud) untuk mengaktifkan peringatan otomatis ke Telegram."
+            )
+
     if mode_sumber == "cloud":
         st.info(
             "Anda sedang membuka dasbor versi **Online (Streamlit Cloud)**. Kontrol penulisan berkas "

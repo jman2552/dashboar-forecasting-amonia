@@ -158,6 +158,14 @@ PATH_AKTIF = os.path.join(ARTIFACT_DIR, "aktif.json")
 PATH_STATUS = os.path.join(ARTIFACT_DIR, "status_training.json")
 PATH_RAPOR = os.path.join(ARTIFACT_DIR, "rapor_terakhir.json")
 PATH_RIWAYAT = os.path.join(ARTIFACT_DIR, "riwayat_training.csv")
+PATH_LOSS_CSV = os.path.join(ARTIFACT_DIR, "riwayat_loss.csv")
+PATH_LOSS_PNG = os.path.join(ARTIFACT_DIR, "kurva_loss.png")
+PATH_LOSS_FED_PNG = os.path.join(ARTIFACT_DIR, "kurva_loss_fedformer.png")
+PATH_UJI_METRIK_CSV = os.path.join(ARTIFACT_DIR, "tabel_metrik_uji.csv")
+PATH_UJI_HORIZON_CSV = os.path.join(ARTIFACT_DIR, "tabel_metrik_horizon_uji.csv")
+PATH_UJI_PREDIKSI_CSV = os.path.join(ARTIFACT_DIR, "hasil_uji_prediksi.csv")
+PATH_UJI_PNG = os.path.join(ARTIFACT_DIR, "hasil_uji_prediksi_vs_aktual.png")
+PATH_UJI_BASELINE_PNG = os.path.join(ARTIFACT_DIR, "perbandingan_baseline_uji.png")
 FILE_PICU = os.path.join(ARTIFACT_DIR, "picu_latih.flag")
 FILE_GANTI_AIR = os.path.join(ARTIFACT_DIR, "ganti_air.txt")
 KOLOM_RIWAYAT = ["waktu", "alasan_latih", "keputusan", "alasan_keputusan", "versi_baru", "versi_aktif", "tier",
@@ -500,13 +508,14 @@ def prediksi(model, dl):
     return torch.cat(hasil).numpy()
 
 
-def latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=""):
+def latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag="", hist=None):
     model = buat_model_berseed(Model, nama, seed, n_fitur, cfg).to(DEV)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.HuberLoss(delta=1.0)
     terbaik, state, sabar, ep_terbaik = float("inf"), None, 0, 0
     for ep in range(1, cfg["epoch"] + 1):
         model.train()
+        tot_tr, n_tr = 0.0, 0
         for x, xm, y, ym, _ in dl_tr:
             x, xm, y, ym = x.to(DEV), xm.to(DEV), y.to(DEV), ym.to(DEV)
             out = model(x, xm, dekoder_input(y), ym)
@@ -515,9 +524,30 @@ def latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr, tag=""):
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-        lv = float(np.abs(prediksi(model, dl_va) - t_va).mean())
-        log(f"  {tag} epoch {ep:02d}/{cfg['epoch']}  MAE validasi (terstandar) = {lv:.4f}")
-        status(tahap=tag, epoch=ep, epoch_total=cfg["epoch"], val_mae=round(lv, 4))
+            tot_tr += float(loss.item()) * x.size(0)
+            n_tr += x.size(0)
+        loss_tr = tot_tr / max(n_tr, 1)
+
+        model.eval()
+        tot_va, n_va, preds_va = 0.0, 0, []
+        with torch.no_grad():
+            for x, xm, y, ym, base in dl_va:
+                x, xm, y, ym = x.to(DEV), xm.to(DEV), y.to(DEV), ym.to(DEV)
+                out_raw = model(x, xm, dekoder_input(y), ym)[:, -PRED_LEN:, 0]
+                v_loss = loss_fn(out_raw, y[:, -PRED_LEN:, 0])
+                tot_va += float(v_loss.item()) * x.size(0)
+                n_va += x.size(0)
+                preds_va.append(out_raw.cpu() + base[:, None])
+        loss_va = tot_va / max(n_va, 1)
+        lv = float(np.abs(torch.cat(preds_va).numpy() - t_va).mean())
+
+        log(f"  {tag} epoch {ep:02d}/{cfg['epoch']}  loss_latih = {loss_tr:.4f} | loss_val = {loss_va:.4f} | "
+            f"MAE validasi (terstandar) = {lv:.4f}")
+        status(tahap=tag, epoch=ep, epoch_total=cfg["epoch"], val_mae=round(lv, 4),
+               train_loss=round(loss_tr, 4), val_loss=round(loss_va, 4))
+        if hist is not None:
+            hist.append(dict(model=nama, seed=int(seed), lr=float(lr), tag=tag, epoch=int(ep),
+                             loss_latih=round(loss_tr, 6), loss_val=round(loss_va, 6), val_mae=round(lv, 6)))
         if lv < terbaik - 1e-4:
             terbaik, sabar, ep_terbaik = lv, 0, ep
             state = {k: w.detach().clone() for k, w in model.state_dict().items()}
@@ -660,8 +690,242 @@ def tambah_riwayat(rapor):
     pd.DataFrame([baris]).to_csv(PATH_RIWAYAT, mode="a", header=not ada, index=False)
 
 
+def simpan_kurva_loss(hist_loss, lr_pakai, eps, names):
+    """Simpan riwayat loss latih & validasi per epoch ke CSV dan gambar grafik PNG di artifacts/."""
+    if not hist_loss:
+        return
+    os.makedirs(ARTIFACT_DIR, exist_ok=True)
+    df_l = pd.DataFrame(hist_loss)
+    df_l["lr_terpilih"] = df_l.apply(lambda r: abs(float(r["lr"]) - float(lr_pakai[r["model"]])) < 1e-12, axis=1)
+    df_l.to_csv(PATH_LOSS_CSV, index=False)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        n = len(names)
+        fig, axes = plt.subplots(1, n, figsize=(6 * n, 4.2), squeeze=False)
+        for i, nama in enumerate(names):
+            ax = axes[0, i]
+            sub = df_l[(df_l["model"] == nama) & (df_l["lr_terpilih"]) & (df_l["seed"] == SEEDS[0])]
+            if len(sub):
+                ax.plot(sub["epoch"], sub["loss_latih"], marker="o", markersize=3, linewidth=1.8, label="Loss latih (Huber)")
+                ax.plot(sub["epoch"], sub["loss_val"], marker="s", markersize=3, linewidth=1.8, label="Loss validasi (Huber)")
+                ep_best = eps[nama][0]
+                ax.axvline(ep_best, color="gray", linestyle="--", linewidth=1.1, label=f"Terbaik (putaran {ep_best})")
+            ax.set_title(f"{nama} (lr={lr_pakai[nama]:g}, seed {SEEDS[0]})")
+            ax.set_xlabel("Putaran (Epoch)")
+            ax.set_ylabel("Huber Loss (terstandar)")
+            ax.grid(True, linestyle=":", alpha=0.5)
+            ax.legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(PATH_LOSS_PNG, dpi=150)
+        plt.close(fig)
+
+        if "FEDformer" in names:
+            sub_f = df_l[(df_l["model"] == "FEDformer") & (df_l["lr_terpilih"]) & (df_l["seed"] == SEEDS[0])]
+            if len(sub_f):
+                fig_f, ax_f = plt.subplots(figsize=(7.2, 4.5))
+                ax_f.plot(sub_f["epoch"], sub_f["loss_latih"], marker="o", markersize=4, linewidth=2.0,
+                          label="Loss latih (Huber)")
+                ax_f.plot(sub_f["epoch"], sub_f["loss_val"], marker="s", markersize=4, linewidth=2.0,
+                          label="Loss validasi (Huber)")
+                ep_best_f = eps["FEDformer"][0]
+                ax_f.axvline(ep_best_f, color="gray", linestyle="--", linewidth=1.2,
+                             label=f"Berhenti terbaik (putaran {ep_best_f})")
+                ax_f.set_title(f"Kurva Loss Latih dan Validasi FEDformer (lr={lr_pakai['FEDformer']:g})")
+                ax_f.set_xlabel("Putaran (Epoch)")
+                ax_f.set_ylabel("Huber Loss (terstandar)")
+                ax_f.grid(True, linestyle=":", alpha=0.5)
+                ax_f.legend()
+                fig_f.tight_layout()
+                fig_f.savefig(PATH_LOSS_FED_PNG, dpi=180)
+                plt.close(fig_f)
+        log(f"Kurva loss disimpan: {PATH_LOSS_CSV} & {PATH_LOSS_PNG}")
+    except Exception as e:
+        log(f"PERINGATAN: gagal membuat gambar kurva loss ({e}); data angka tetap ada di {PATH_LOSS_CSV}")
+
+
 def _mae(p, t):
     return float(np.abs(p - t).mean())
+
+
+def _hitung_metrik_lengkap(p_mgl, t_mgl, mae_naif_ref=None):
+    """Hitung MAE, MSE, RMSE, MAPE (%), R2, dan perbaikan vs Naif dalam satuan asli mg/L."""
+    p_arr = np.asarray(p_mgl, dtype=np.float64)
+    t_arr = np.asarray(t_mgl, dtype=np.float64)
+    err = p_arr - t_arr
+    mae = float(np.mean(np.abs(err)))
+    ss_res = float(np.sum(err ** 2))
+    mse = float(ss_res / max(err.size, 1))
+    rmse = float(np.sqrt(mse))
+    mask = np.abs(t_arr) > 1e-6
+    mape = float(np.mean(np.abs(err[mask]) / np.abs(t_arr[mask])) * 100.0) if np.any(mask) else None
+    ss_tot = float(np.sum((t_arr - np.mean(t_arr)) ** 2))
+    r2 = float(1.0 - ss_res / ss_tot) if (err.size >= 2 and ss_tot > 1e-12) else None
+    perb = float((1.0 - mae / mae_naif_ref) * 100.0) if (mae_naif_ref is not None and mae_naif_ref > 0) else None
+    return dict(mae=mae, mse=mse, rmse=rmse, mape=mape, r2=r2, perbaikan_vs_naif_persen=perb)
+
+
+def simpan_hasil_uji(data, uji, t_mgl, model_preds, names, mae_n):
+    """Simpan tabel metrik mg/L, perbandingan baseline, prediksi vs aktual (+30 mnt), dan grafik PNG di artifacts/."""
+    if not uji or len(t_mgl) == 0:
+        return [], [], []
+    os.makedirs(ARTIFACT_DIR, exist_ok=True)
+
+    # 1. Tabel metrik lengkap (satuan asli mg/L setelah dikembalikan dari standardisasi & log1p)
+    baris_metrik = []
+    for label_model, p_arr in model_preds:
+        m_all = _hitung_metrik_lengkap(p_arr, t_mgl, mae_naif_ref=mae_n)
+        m_30 = _hitung_metrik_lengkap(p_arr[:, -1], t_mgl[:, -1], mae_naif_ref=_hitung_metrik_lengkap(model_preds[0][1][:, -1], t_mgl[:, -1])["mae"])
+        baris_metrik.append({
+            "Model": label_model,
+            "MAE (mg/L)": round(m_all["mae"], 6),
+            "MSE": round(m_all["mse"], 8),
+            "RMSE (mg/L)": round(m_all["rmse"], 6),
+            "MAPE (%)": round(m_all["mape"], 2) if m_all["mape"] is not None else None,
+            "R2": round(m_all["r2"], 4) if m_all["r2"] is not None else None,
+            "Perbaikan vs Naif (%)": round(m_all["perbaikan_vs_naif_persen"], 2) if m_all["perbaikan_vs_naif_persen"] is not None else None,
+            "MAE +30m (mg/L)": round(m_30["mae"], 6),
+            "RMSE +30m (mg/L)": round(m_30["rmse"], 6),
+            "R2 +30m": round(m_30["r2"], 4) if m_30["r2"] is not None else None,
+        })
+    df_metrik = pd.DataFrame(baris_metrik)
+    df_metrik.to_csv(PATH_UJI_METRIK_CSV, index=False)
+
+    # 2. Tabel metrik per horizon (+5 s/d +30 menit)
+    baris_horizon = []
+    for h_idx in range(PRED_LEN):
+        menit = 5 * (h_idx + 1)
+        mae_n_h = float(np.mean(np.abs(model_preds[0][1][:, h_idx] - t_mgl[:, h_idx])))
+        for label_model, p_arr in model_preds:
+            mh = _hitung_metrik_lengkap(p_arr[:, h_idx], t_mgl[:, h_idx], mae_naif_ref=mae_n_h)
+            baris_horizon.append({
+                "Horizon (menit)": menit,
+                "Model": label_model,
+                "MAE (mg/L)": round(mh["mae"], 6),
+                "RMSE (mg/L)": round(mh["rmse"], 6),
+                "R2": round(mh["r2"], 4) if mh["r2"] is not None else None,
+            })
+    df_horizon = pd.DataFrame(baris_horizon)
+    df_horizon.to_csv(PATH_UJI_HORIZON_CSV, index=False)
+
+    # 3. Tabel seri Prediksi vs Aktual pada horizon +30 menit (mg/L)
+    ix = data.X0.index
+    w_awal = [str(ix[s + SEQ_LEN - 1]) for s in uji]
+    w_target = [str(ix[s + SEQ_LEN + PRED_LEN - 1]) for s in uji]
+    pred_map = {lbl: arr for lbl, arr in model_preds}
+    df_seri = pd.DataFrame({
+        "waktu_prediksi_dibuat": w_awal,
+        "waktu_target_30m": w_target,
+        "aktual_mgl": np.round(t_mgl[:, -1], 6),
+        "hybrid_mgl": np.round(pred_map["Hybrid"][:, -1], 6),
+        "baseline_naif_mgl": np.round(pred_map["Baseline Naif"][:, -1], 6),
+        "baseline_ma2j_mgl": np.round(pred_map["Baseline MA (2 Jam)"][:, -1], 6),
+    })
+    for nama in names:
+        if nama in pred_map:
+            df_seri[f"{nama}_mgl"] = np.round(pred_map[nama][:, -1], 6)
+    if "Rata-rata Mentah" in pred_map:
+        df_seri["rata_mentah_mgl"] = np.round(pred_map["Rata-rata Mentah"][:, -1], 6)
+    df_seri["galat_hybrid_mgl"] = np.round(np.abs(df_seri["hybrid_mgl"] - df_seri["aktual_mgl"]), 6)
+    df_seri["galat_naif_mgl"] = np.round(np.abs(df_seri["baseline_naif_mgl"] - df_seri["aktual_mgl"]), 6)
+    df_seri.to_csv(PATH_UJI_PREDIKSI_CSV, index=False)
+
+    # 4. Grafik PNG siap pakai untuk skripsi
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.dates as mdates
+        import matplotlib.pyplot as plt
+
+        ts_target = pd.to_datetime(df_seri["waktu_target_30m"])
+        m_hyb_30 = _hitung_metrik_lengkap(pred_map["Hybrid"][:, -1], t_mgl[:, -1], mae_naif_ref=None)
+        m_naif_30 = _hitung_metrik_lengkap(pred_map["Baseline Naif"][:, -1], t_mgl[:, -1], mae_naif_ref=None)
+
+        # Gambar 1: Prediksi vs Aktual (+30 menit) + Galat Absolut
+        fig, (ax1, ax2) = plt.subplots(
+            2, 1, figsize=(11.5, 6.8), sharex=True, gridspec_kw={"height_ratios": [2.3, 1.0]}
+        )
+        ax1.plot(ts_target, df_seri["aktual_mgl"], color="#0f172a", linewidth=2.1, label="Aktual (mg/L)")
+        ax1.plot(ts_target, df_seri["hybrid_mgl"], color="#0d9488", linewidth=2.0, label="Hybrid (FEDformer+DLinear+Naif)")
+        if "FEDformer_mgl" in df_seri:
+            ax1.plot(ts_target, df_seri["FEDformer_mgl"], color="#2563eb", linewidth=1.2, alpha=0.75, linestyle="--", label="FEDformer")
+        if "DLinear_mgl" in df_seri:
+            ax1.plot(ts_target, df_seri["DLinear_mgl"], color="#7c3aed", linewidth=1.2, alpha=0.75, linestyle="-.", label="DLinear")
+        ax1.plot(ts_target, df_seri["baseline_naif_mgl"], color="#d97706", linewidth=1.3, alpha=0.85, linestyle=":", label="Baseline Naif")
+        r2_txt = f"{m_hyb_30['r2']:.4f}" if m_hyb_30["r2"] is not None else "-"
+        ax1.set_title(
+            f"Hasil Prediksi pada Data Uji (Horizon +30 Menit, n={len(uji)} window)\n"
+            f"Hybrid: MAE={m_hyb_30['mae']:.4f} mg/L, RMSE={m_hyb_30['rmse']:.4f} mg/L, R²={r2_txt} | "
+            f"Baseline Naif: MAE={m_naif_30['mae']:.4f} mg/L, RMSE={m_naif_30['rmse']:.4f} mg/L",
+            fontsize=10.5, fontweight="bold",
+        )
+        ax1.set_ylabel("Kadar NH3 (mg/L)")
+        ax1.grid(True, linestyle=":", alpha=0.5)
+        ax1.legend(loc="best", ncol=3, fontsize=8.5)
+
+        ax2.plot(ts_target, df_seri["galat_hybrid_mgl"], color="#0d9488", linewidth=1.5, label="Galat |Hybrid - Aktual|")
+        ax2.plot(ts_target, df_seri["galat_naif_mgl"], color="#d97706", linewidth=1.3, linestyle=":", label="Galat |Naif - Aktual|")
+        ax2.set_ylabel("Galat Absolut (mg/L)")
+        ax2.set_xlabel("Waktu Target (WIB)")
+        ax2.grid(True, linestyle=":", alpha=0.5)
+        ax2.legend(loc="best", fontsize=8.5)
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d-%m %H:%M"))
+        fig.autofmt_xdate(rotation=25)
+        fig.tight_layout()
+        fig.savefig(PATH_UJI_PNG, dpi=180, facecolor="white")
+        plt.close(fig)
+
+        # Gambar 2: Perbandingan Metrik dengan Baseline & MAE per Horizon
+        fig_b, (bx1, bx2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+        labels_b = list(df_metrik["Model"])
+        x_pos = np.arange(len(labels_b))
+        lebar = 0.36
+        bars1 = bx1.bar(x_pos - lebar / 2, df_metrik["MAE (mg/L)"], width=lebar, color="#0d9488", label="MAE (mg/L)")
+        bars2 = bx1.bar(x_pos + lebar / 2, df_metrik["RMSE (mg/L)"], width=lebar, color="#2563eb", label="RMSE (mg/L)")
+        for b in list(bars1) + list(bars2):
+            val_b = b.get_height()
+            bx1.text(b.get_x() + b.get_width() / 2, val_b, f"{val_b:.4f}", ha="center", va="bottom", fontsize=7.5, rotation=0)
+        bx1.set_xticks(x_pos)
+        bx1.set_xticklabels(labels_b, rotation=20, ha="right", fontsize=8.5)
+        bx1.set_ylabel("Galat dalam Satuan Asli (mg/L)")
+        bx1.set_title("Perbandingan MAE & RMSE dengan Baseline (Data Uji)", fontsize=10, fontweight="bold")
+        bx1.grid(True, axis="y", linestyle=":", alpha=0.5)
+        bx1.legend(fontsize=8.5)
+
+        gaya = {
+            "Baseline Naif": dict(color="#d97706", linestyle=":", marker="o"),
+            "Baseline MA (2 Jam)": dict(color="#64748b", linestyle="--", marker="x"),
+            "FEDformer": dict(color="#2563eb", linestyle="--", marker="^"),
+            "DLinear": dict(color="#7c3aed", linestyle="-.", marker="s"),
+            "Hybrid": dict(color="#0d9488", linestyle="-", marker="D"),
+        }
+        for mdl in ["Baseline Naif", "Baseline MA (2 Jam)"] + list(names) + ["Hybrid"]:
+            sub_h = df_horizon[df_horizon["Model"] == mdl]
+            if len(sub_h):
+                st_g = gaya.get(mdl, dict(linestyle="-", marker="o"))
+                bx2.plot(sub_h["Horizon (menit)"], sub_h["MAE (mg/L)"], linewidth=1.8, markersize=5, label=mdl, **st_g)
+        bx2.set_xticks([5 * (i + 1) for i in range(PRED_LEN)])
+        bx2.set_xlabel("Horizon Prediksi (Menit ke Depan)")
+        bx2.set_ylabel("MAE (mg/L)")
+        bx2.set_title("MAE per Horizon (+5 s/d +30 Menit)", fontsize=10, fontweight="bold")
+        bx2.grid(True, linestyle=":", alpha=0.5)
+        bx2.legend(fontsize=8)
+        fig_b.tight_layout()
+        fig_b.savefig(PATH_UJI_BASELINE_PNG, dpi=180, facecolor="white")
+        plt.close(fig_b)
+        log(f"Hasil uji & grafik disimpan: {PATH_UJI_METRIK_CSV}, {PATH_UJI_PNG}, {PATH_UJI_BASELINE_PNG}")
+    except Exception as e:
+        log(f"PERINGATAN: gagal membuat gambar hasil uji ({e}); tabel CSV tetap disimpan.")
+
+    # Ringkas untuk rapor_terakhir.json (untuk sinkronisasi dashboard & Firebase)
+    seri_limit = df_seri.tail(350)
+    return (
+        json.loads(df_metrik.to_json(orient="records")),
+        json.loads(df_horizon.to_json(orient="records")),
+        json.loads(seri_limit.to_json(orient="records")),
+    )
 
 
 # ------------------------- training + keputusan -------------------------
@@ -729,6 +993,7 @@ def jalankan_training(alasan, paksa=False):
     vals = {n: [] for n in names}
     eps = {n: [] for n in names}
     lr_pakai = {}
+    hist_loss = []
     for nama in names:
         Model = kelas[nama]
         pilihan = LR_PILIHAN.get(nama, [LR_BAWAAN.get(nama, 1e-4)]) if PILIH_LR else [LR_BAWAAN.get(nama, 1e-4)]
@@ -736,7 +1001,7 @@ def jalankan_training(alasan, paksa=False):
             percobaan = []
             for lr in pilihan:
                 m, lv, ep = latih(Model, nama, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr,
-                                  tag=f"{nama} lr={lr:g}")
+                                  tag=f"{nama} lr={lr:g}", hist=hist_loss)
                 percobaan.append((lv, lr, m, ep))
             lv0, lr0, m0, ep0 = min(percobaan, key=lambda z: z[0])
             log(f"Pilih LR {nama}: " + ", ".join(f"{lr:g}->{lv:.4f}" for lv, lr, _, _ in percobaan)
@@ -745,12 +1010,14 @@ def jalankan_training(alasan, paksa=False):
         else:
             lr0 = pilihan[0]
             m0, lv0, ep0 = latih(Model, nama, SEEDS[0], dl_tr, dl_va, t_va, n_fitur, cfg, lr0,
-                                 tag=f"{nama} seed{SEEDS[0]}")
+                                 tag=f"{nama} seed{SEEDS[0]}", hist=hist_loss)
         lr_pakai[nama] = lr0
         models[nama].append(m0), vals[nama].append(lv0), eps[nama].append(ep0)
         for seed in SEEDS[1:]:
-            m, lv, ep = latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr0, tag=f"{nama} seed{seed}")
+            m, lv, ep = latih(Model, nama, seed, dl_tr, dl_va, t_va, n_fitur, cfg, lr0,
+                              tag=f"{nama} seed{seed}", hist=hist_loss)
             models[nama].append(m), vals[nama].append(lv), eps[nama].append(ep)
+    simpan_kurva_loss(hist_loss, lr_pakai, eps, names)
 
     bobot = []
     for si in range(len(SEEDS)):
@@ -785,10 +1052,15 @@ def jalankan_training(alasan, paksa=False):
     p, t, n = prediksi_window(cand, data, uji)
     mae_n, mae_c = _mae(n, t), _mae(p, t)
     mae_per = {}
+    pred_per_model = {}
     for ni, nama in enumerate(names):
         bw = [[1.0 if j == ni else 0.0 for j in range(len(names))] for _ in SEEDS]
-        mae_per[nama] = _mae(prediksi_window(cand, data, uji, bobot=bw)[0], t)
-    mae_raw = _mae(prediksi_window(cand, data, uji, bobot=[[1.0 / len(names)] * len(names) for _ in SEEDS])[0], t)
+        p_m_uji = prediksi_window(cand, data, uji, bobot=bw)[0]
+        pred_per_model[nama] = p_m_uji
+        mae_per[nama] = _mae(p_m_uji, t)
+    p_raw = prediksi_window(cand, data, uji, bobot=[[1.0 / len(names)] * len(names) for _ in SEEDS])[0]
+    mae_raw = _mae(p_raw, t)
+    p_ma2j = np.stack([np.repeat(np.mean(np.expm1(data.Xraw[s:s + SEQ_LEN, 0])), PRED_LEN) for s in uji])
     layak_c = mae_c < mae_n * (1 - MARGIN_NAIF)
     mae_ch, layak_ch = None, False
     if art_ch is not None and data_ch is not None:
@@ -818,6 +1090,11 @@ def jalankan_training(alasan, paksa=False):
         + (f" | model aktif lama {mae_ch:.4f}" if mae_ch is not None else ""))
     log(f"KEPUTUSAN: {'PAKAI kandidat' if deploy else 'PERTAHANKAN model aktif'} (mode {mode}) - {ket}")
 
+    urutan_uji = [("Baseline Naif", n), ("Baseline MA (2 Jam)", p_ma2j)] + [
+        (nama, pred_per_model[nama]) for nama in names
+    ] + [("Rata-rata Mentah", p_raw), ("Hybrid", p)]
+    metrik_uji_tbl, metrik_horizon_tbl, seri_uji_30m = simpan_hasil_uji(data, uji, t, urutan_uji, names, mae_n)
+
     rapor = dict(waktu=str(sekarang()), alasan_latih=alasan, keputusan="pakai_kandidat" if deploy else "pertahankan",
                  alasan_keputusan=ket, versi_baru=versi if deploy else None,
                  versi_aktif=versi if deploy else (art_ch or {}).get("versi"), mode=mode, tier=cfg["tier"],
@@ -825,7 +1102,9 @@ def jalankan_training(alasan, paksa=False):
                  mae_naif=mae_n, mae_model_mentah=mae_raw, mae_model_alpha=mae_c, mae_model_aktif_lama=mae_ch,
                  mae_mentah_per_model=mae_per, perbaikan_vs_naif_persen=perbaikan, bobot=bobot,
                  bobot_rata=bobot_rata, alpha_rata=float(np.mean([sum(w) for w in bobot])),
-                 epoch_terbaik=eps, val_mae=vals, detik=round(time.time() - t0, 1))
+                 epoch_terbaik=eps, val_mae=vals, detik=round(time.time() - t0, 1),
+                 tabel_metrik_uji=metrik_uji_tbl, metrik_per_horizon_uji=metrik_horizon_tbl,
+                 seri_uji_30m=seri_uji_30m)
     if deploy:
         meta["mode"], meta["alasan"] = mode, ket
         meta["metrik_uji"] = dict(n=len(uji), mae_naif=mae_n, mae_mentah=mae_raw, mae_hybrid=mae_c,

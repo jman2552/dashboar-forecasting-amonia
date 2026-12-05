@@ -1135,6 +1135,63 @@ export default function App() {
               </div>
             </div>
 
+            {(() => {
+              const fut30 = futureRows.filter((r) => r.menitKeDepan === 30);
+              const latestFut30 = fut30.length > 0 ? fut30[fut30.length - 1] : futureRows[futureRows.length - 1];
+              const aktNh3 = latestValid?.nh3 ?? null;
+              const pred30 = latestFut30 ? latestFut30.prediksi : null;
+              const puncak =
+                aktNh3 !== null && pred30 !== null
+                  ? Math.max(aktNh3, pred30)
+                  : aktNh3 !== null
+                  ? aktNh3
+                  : pred30;
+
+              if (puncak === null) {
+                return (
+                  <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4 text-xs text-slate-600 dark:text-slate-300">
+                    <strong>Peringatan Dini:</strong> Belum ada data sensor maupun titik prakiraan terbaru untuk dievaluasi.
+                  </div>
+                );
+              }
+              if (puncak >= BATAS_BAHAYA) {
+                return (
+                  <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 rounded-md p-4 text-xs text-rose-900 dark:text-rose-100 space-y-1">
+                    <div className="font-bold text-sm">
+                      PERINGATAN BAHAYA — Kadar NH3 Melewati Batas {BATAS_BAHAYA.toFixed(2)} mg/L
+                    </div>
+                    <p>
+                      NH3 aktual: <strong>{aktNh3 !== null ? `${aktNh3.toFixed(4)} mg/L` : '-'}</strong> | Prakiraan +30 menit:{' '}
+                      <strong>{pred30 !== null ? `${pred30.toFixed(4)} mg/L` : '-'}</strong>
+                      {latestFut30 ? ` (pukul ${latestFut30.waktuTarget.slice(11, 16)} WIB)` : ''}.
+                    </p>
+                  </div>
+                );
+              }
+              if (puncak >= BATAS_WASPADA) {
+                return (
+                  <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-md p-4 text-xs text-amber-900 dark:text-amber-100 space-y-1">
+                    <div className="font-bold text-sm">
+                      PERINGATAN WASPADA — Kadar NH3 Melewati Batas {BATAS_WASPADA.toFixed(2)} mg/L
+                    </div>
+                    <p>
+                      NH3 aktual: <strong>{aktNh3 !== null ? `${aktNh3.toFixed(4)} mg/L` : '-'}</strong> | Prakiraan +30 menit:{' '}
+                      <strong>{pred30 !== null ? `${pred30.toFixed(4)} mg/L` : '-'}</strong>
+                      {latestFut30 ? ` (pukul ${latestFut30.waktuTarget.slice(11, 16)} WIB)` : ''}.
+                    </p>
+                  </div>
+                );
+              }
+              return (
+                <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 rounded-md p-4 text-xs text-emerald-900 dark:text-emerald-100">
+                  <strong>Peringatan Dini — Kondisi Aman:</strong> NH3 aktual{' '}
+                  <strong>{aktNh3 !== null ? `${aktNh3.toFixed(4)} mg/L` : '-'}</strong> dan prakiraan +30 menit{' '}
+                  <strong>{pred30 !== null ? `${pred30.toFixed(4)} mg/L` : '-'}</strong> berada di bawah batas waspada{' '}
+                  {BATAS_WASPADA.toFixed(2)} mg/L.
+                </div>
+              );
+            })()}
+
             {dedupedSensor.length === 0 ? (
               <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-8 text-center space-y-3">
                 <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">

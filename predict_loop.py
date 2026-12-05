@@ -93,17 +93,10 @@ def inisialisasi_db(conn: sqlite3.Connection) -> None:
             status_loop TEXT,
             pesan TEXT,
             terakhir_picu_latih TEXT,
-            terakhir_notif_telegram TEXT,
-            level_notif_terakhir TEXT,
             diperbarui TEXT
         );
         """
     )
-    cols_sl = {r[1] for r in conn.execute("PRAGMA table_info(status_loop)").fetchall()}
-    if "terakhir_notif_telegram" not in cols_sl:
-        conn.execute("ALTER TABLE status_loop ADD COLUMN terakhir_notif_telegram TEXT")
-    if "level_notif_terakhir" not in cols_sl:
-        conn.execute("ALTER TABLE status_loop ADD COLUMN level_notif_terakhir TEXT")
     conn.commit()
 
 
@@ -305,115 +298,6 @@ def evaluasi_mae_6jam_dan_picu(conn: sqlite3.Connection, ref_waktu: pd.Timestamp
     return dict(n=n, mae_model=mae_model, mae_naif=mae_naif, dipicu=dipicu)
 
 
-def evaluasi_dan_kirim_telegram(conn: sqlite3.Connection, df: pd.DataFrame, hasil: dict) -> dict:
-    """Kirim notifikasi Telegram bila NH3 aktual atau prakiraan 30 menit melewati batas waspada/bahaya
-    (dengan jeda anti-spam TELEGRAM_JEDA_MENIT) atau kembali aman setelah waspada/bahaya."""
-    if not config.TELEGRAM_AKTIF or not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_CHAT_ID:
-        return dict(terkirim=False, alasan="tidak aktif/belum dikonfigurasi")
-
-    nh3_akt = suhu_akt = ph_akt = None
-    w_akt = "-"
-    if df is not None and not df.empty and "nh3_mgl" in df.columns:
-        df_v = df.dropna(subset=["nh3_mgl"])
-        if not df_v.empty:
-            ts_last = pd.Timestamp(df_v.index[-1])
-            w_akt = f"{ts_last:%Y-%m-%d %H:%M} WIB"
-            nh3_akt = _ke_float_atau_none(df_v["nh3_mgl"].iloc[-1])
-            if "suhu" in df_v.columns:
-                suhu_akt = _ke_float_atau_none(df_v["suhu"].iloc[-1])
-            if "ph" in df_v.columns:
-                ph_akt = _ke_float_atau_none(df_v["ph"].iloc[-1])
-
-    pred_30 = None
-    w_target = "-"
-    tabel = hasil.get("tabel") if isinstance(hasil, dict) else None
-    if tabel is not None and len(tabel) > 0:
-        sub30 = tabel[tabel["menit_ke_depan"] == 30] if "menit_ke_depan" in tabel.columns else tabel.tail(1)
-        if sub30.empty:
-            sub30 = tabel.tail(1)
-        pred_30 = _ke_float_atau_none(sub30["prediksi_nh3_mgl"].iloc[-1])
-        w_target = f"{pd.Timestamp(sub30['waktu'].iloc[-1]):%H:%M} WIB"
-
-    nilai_uji = [x for x in (nh3_akt, pred_30) if x is not None]
-    if not nilai_uji:
-        return dict(terkirim=False, alasan="belum ada nilai NH3")
-
-    puncak = max(nilai_uji)
-    if puncak >= config.BATAS_BAHAYA:
-        level, rank = "BAHAYA", 2
-    elif puncak >= config.BATAS_WASPADA:
-        level, rank = "WASPADA", 1
-    else:
-        level, rank = "AMAN", 0
-
-    rank_map = {"AMAN": 0, "WASPADA": 1, "BAHAYA": 2}
-    st_row = conn.execute(
-        "SELECT terakhir_notif_telegram, level_notif_terakhir FROM status_loop WHERE id = 1"
-    ).fetchone()
-    prev_level = (st_row["level_notif_terakhir"] if st_row and st_row["level_notif_terakhir"] else "AMAN")
-    prev_rank = rank_map.get(prev_level, 0)
-    last_ts = None
-    if st_row and st_row["terakhir_notif_telegram"]:
-        try:
-            last_ts = pd.Timestamp(st_row["terakhir_notif_telegram"])
-        except (ValueError, TypeError):
-            last_ts = None
-
-    sekarang_ts = sekarang()
-    kirim = False
-    if rank >= 1:
-        if rank > prev_rank or last_ts is None:
-            kirim = True
-        elif (sekarang_ts - last_ts) >= pd.Timedelta(minutes=config.TELEGRAM_JEDA_MENIT):
-            kirim = True
-    elif rank == 0 and prev_rank >= 1:
-        kirim = True
-
-    if not kirim:
-        return dict(terkirim=False, level=level, alasan="masih dalam jeda atau kondisi aman")
-
-    ikon = "🚨" if level == "BAHAYA" else ("⚠️" if level == "WASPADA" else "✅")
-    akt_str = f"{nh3_akt:.4f} mg/L" if nh3_akt is not None else "-"
-    pred_str = f"{pred_30:.4f} mg/L (pukul {w_target})" if pred_30 is not None else "-"
-    suhu_str = f"{suhu_akt:.1f} °C" if suhu_akt is not None else "-"
-    ph_str = f"{ph_akt:.2f}" if ph_akt is not None else "-"
-
-    if level == "BAHAYA":
-        saran = "Saran: segera ganti air sebagian, hentikan pakan sementara, maksimalkan aerator, dan cek sensor."
-    elif level == "WASPADA":
-        saran = "Saran: pantau kolam ketat, kurangi pakan sementara, pastikan aerator optimal."
-    else:
-        saran = "Kadar NH3 aktual dan prakiraan +30 menit kembali berada di bawah batas waspada."
-
-    teks = (
-        f"{ikon} <b>PEMANTAU AMONIA KOLAM NILA — STATUS {level}</b>\n"
-        f"Waktu data: {w_akt}\n"
-        f"• NH3 Aktual: <b>{akt_str}</b>\n"
-        f"• Prakiraan +30 mnt: <b>{pred_str}</b>\n"
-        f"• Suhu / pH: {suhu_str} / {ph_str}\n"
-        f"• Ambang: Waspada &ge; {config.BATAS_WASPADA:.2f} | Bahaya &ge; {config.BATAS_BAHAYA:.2f} mg/L\n\n"
-        f"{saran}"
-    )
-
-    ok, ket = config.kirim_telegram(teks)
-    if ok:
-        conn.execute(
-            """
-            INSERT INTO status_loop (id, terakhir_notif_telegram, level_notif_terakhir, diperbarui)
-            VALUES (1, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                terakhir_notif_telegram = excluded.terakhir_notif_telegram,
-                level_notif_terakhir = excluded.level_notif_terakhir,
-                diperbarui = excluded.diperbarui
-            """,
-            (_fmt_ts(sekarang_ts), level, _fmt_ts(sekarang_ts)),
-        )
-        log_prediksi(f"Telegram [{level}]: {ket}")
-    else:
-        log_prediksi(f"PERINGATAN Telegram [{level}]: {ket}")
-    return dict(terkirim=ok, level=level, keterangan=ket)
-
-
 def catat_status_loop(
     conn: sqlite3.Connection,
     status_loop: str,
@@ -611,7 +495,6 @@ def jalankan_satu_siklus(db_path: str = DB_PATH) -> dict:
             waktu_data_terakhir=w_data,
             sukses=True,
         )
-        evaluasi_dan_kirim_telegram(conn, df, hasil)
         conn.commit()
         ekspor_prediksi_csv(conn, config.PREDIKSI_CSV_PATH)
         sinkron_ke_firebase(conn)
@@ -660,17 +543,7 @@ def main() -> None:
     ap.add_argument("--sekali", action="store_true", help="jalankan satu siklus lalu keluar")
     ap.add_argument("--tanpa-tunggu-awal", action="store_true", help="langsung jalankan siklus pertama tanpa menunggu slot")
     ap.add_argument("--interval-detik", type=float, default=None, help="override jeda antar siklus (untuk uji/simulasi)")
-    ap.add_argument("--uji-telegram", action="store_true", help="kirim pesan tes ke Bot Telegram lalu keluar")
     args = ap.parse_args()
-
-    if args.uji_telegram:
-        ok, ket = config.kirim_telegram(
-            f"✅ <b>Tes Notifikasi Pemantau Amonia Kolam Nila</b>\n"
-            f"Terhubung pada {_fmt_ts(sekarang())} WIB.\n"
-            f"Ambang Waspada: &ge; {config.BATAS_WASPADA:.2f} mg/L | Bahaya: &ge; {config.BATAS_BAHAYA:.2f} mg/L"
-        )
-        print(("BERHASIL: " if ok else "GAGAL: ") + ket)
-        return
 
     log_prediksi(
         f"predict_loop dimulai | db={DB_PATH} | tunda_slot=+{config.TUNDA_SETELAH_KELIPATAN_DETIK}s"

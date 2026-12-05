@@ -232,19 +232,6 @@ def _ambil_fb_secrets_cfg() -> Dict[str, Any]:
     return {}
 
 
-def _ambil_kredensial_telegram() -> Tuple[str, str]:
-    tok = config.TELEGRAM_BOT_TOKEN
-    cid = config.TELEGRAM_CHAT_ID
-    try:
-        if "telegram" in st.secrets:
-            tg_sec = dict(st.secrets["telegram"])
-            tok = str(tg_sec.get("bot_token") or tok or "").strip()
-            cid = str(tg_sec.get("chat_id") or cid or "").strip()
-    except Exception:
-        pass
-    return tok, cid
-
-
 def _ambil_rtdb_json(db_url: str, path: str) -> Any:
     if _ada_secrets_firebase():
         _inisialisasi_firebase_cloud()
@@ -747,7 +734,7 @@ def main() -> None:
     c7.metric("Terakhir Model Dilatih", kapan_dilatih_ringkas)
 
     # =================== 2. PANEL PERINGATAN DINI ===================
-    st.subheader("Peringatan Dini (Prakiraan 30 Menit)")
+    st.subheader("Peringatan Dini (Kondisi Aktual & Prakiraan 30 Menit)")
     df_terbaru_30 = (
         df_terbaru[df_terbaru["menit_ke_depan"] == 30]
         if (not df_terbaru.empty and "menit_ke_depan" in df_terbaru.columns)
@@ -756,29 +743,44 @@ def main() -> None:
     if df_terbaru_30.empty and not df_terbaru.empty:
         df_terbaru_30 = df_terbaru.sort_values("menit_ke_depan").tail(1)
     if not df_terbaru_30.empty:
-        puncak = float(df_terbaru_30["prediksi"].iloc[-1])
+        puncak_pred = float(df_terbaru_30["prediksi"].iloc[-1])
         waktu_puncak = df_terbaru_30["waktu_target"].iloc[-1]
         w_puncak_str = f"{pd.Timestamp(waktu_puncak):%H:%M}" if pd.notna(waktu_puncak) else "-"
-        if puncak >= config.BATAS_BAHAYA:
+        puncak_eval = max(puncak_pred, nh3_terakhir) if nh3_terakhir is not None else puncak_pred
+        nh3_str = f"**{nh3_terakhir:.3f} mg/L**" if nh3_terakhir is not None else "**-**"
+        if puncak_eval >= config.BATAS_BAHAYA:
             st.error(
-                f"**PERINGATAN BAHAYA**: Prakiraan NH3 mencapai **{puncak:.3f} mg/L** pada pukul **{w_puncak_str}** "
-                f"(melewati batas bahaya {config.BATAS_BAHAYA} mg/L). "
-                "Rekomendasi: segera pertimbangkan ganti air sebagian, hentikan pemberian pakan sementara, "
-                "tingkatkan aerasi kolam, dan periksa pembacaan sensor. *(Tidak ada kontrol aktuator otomatis)*."
+                f"**PERINGATAN BAHAYA**: NH3 aktual {nh3_str} | Prakiraan +30 menit **{puncak_pred:.3f} mg/L** pada pukul **{w_puncak_str}** "
+                f"(melewati batas bahaya {config.BATAS_BAHAYA} mg/L)."
             )
-        elif puncak >= config.BATAS_WASPADA:
+        elif puncak_eval >= config.BATAS_WASPADA:
             st.warning(
-                f"**PERINGATAN WASPADA**: Prakiraan NH3 mencapai **{puncak:.3f} mg/L** pada pukul **{w_puncak_str}** "
-                f"(melewati batas waspada {config.BATAS_WASPADA} mg/L). "
-                "Rekomendasi: pantau ketat kolam, kurangi pakan sementara, pastikan aerator optimal, "
-                "dan siapkan penggantian air sebagian bila tren terus naik. *(Tidak ada kontrol aktuator otomatis)*."
+                f"**PERINGATAN WASPADA**: NH3 aktual {nh3_str} | Prakiraan +30 menit **{puncak_pred:.3f} mg/L** pada pukul **{w_puncak_str}** "
+                f"(melewati batas waspada {config.BATAS_WASPADA} mg/L)."
             )
         else:
             st.success(
-                f"Prakiraan 30 menit ke depan aman (puncak **{puncak:.3f} mg/L** < batas waspada {config.BATAS_WASPADA} mg/L)."
+                f"Kondisi aman: NH3 aktual {nh3_str} dan prakiraan +30 menit **{puncak_pred:.3f} mg/L** (< batas waspada {config.BATAS_WASPADA} mg/L)."
+                if nh3_terakhir is not None
+                else f"Prakiraan 30 menit ke depan aman (puncak **{puncak_pred:.3f} mg/L** < batas waspada {config.BATAS_WASPADA} mg/L)."
+            )
+    elif nh3_terakhir is not None:
+        if nh3_terakhir >= config.BATAS_BAHAYA:
+            st.error(
+                f"**PERINGATAN BAHAYA (Data Aktual)**: Kadar NH3 terakhir mencapai **{nh3_terakhir:.3f} mg/L** "
+                f"(>= batas bahaya {config.BATAS_BAHAYA} mg/L)."
+            )
+        elif nh3_terakhir >= config.BATAS_WASPADA:
+            st.warning(
+                f"**PERINGATAN WASPADA (Data Aktual)**: Kadar NH3 terakhir mencapai **{nh3_terakhir:.3f} mg/L** "
+                f"(>= batas waspada {config.BATAS_WASPADA} mg/L)."
+            )
+        else:
+            st.info(
+                f"NH3 aktual saat ini aman (**{nh3_terakhir:.3f} mg/L** < batas waspada {config.BATAS_WASPADA} mg/L). Menunggu titik prakiraan 30 menit terbaru."
             )
     else:
-        st.info("Belum ada titik prakiraan terbaru untuk dievaluasi oleh panel peringatan dini.")
+        st.info("Belum ada data sensor maupun titik prakiraan terbaru untuk dievaluasi oleh panel peringatan dini.")
 
     # =================== 3. GRAFIK UTAMA (AKTUAL VS PREDIKSI HYBRID 30 MENIT) ===================
     st.subheader("Grafik Utama: Pembanding Aktual vs Prediksi Hybrid 30 Menit")
@@ -1265,52 +1267,6 @@ def main() -> None:
 
     # =================== 6. KONTROL & UNDUH RIWAYAT ===================
     st.subheader("Kontrol Sistem & Data")
-
-    tg_tok, tg_cid = _ambil_kredensial_telegram()
-    with st.expander("Notifikasi Bot Telegram", expanded=False):
-        if tg_tok and tg_cid and config.TELEGRAM_AKTIF:
-            st.success(
-                f"Bot Telegram **terhubung** (pengiriman otomatis berjalan di `predict_loop.py` saat NH3 aktual atau "
-                f"prakiraan +30 menit melewati batas Waspada/Bahaya dengan jeda {config.TELEGRAM_JEDA_MENIT:.0f} menit)."
-            )
-            tg1, tg2 = st.columns(2)
-            if tg1.button("Kirim Tes Notifikasi Telegram", use_container_width=True):
-                ok_tg, ket_tg = config.kirim_telegram(
-                    f"✅ <b>Tes Notifikasi Dashboard Pemantau Amonia</b>\n"
-                    f"Dikirim pada {sekarang_lokal():%Y-%m-%d %H:%M:%S} WIB.",
-                    bot_token=tg_tok,
-                    chat_id=tg_cid,
-                )
-                if ok_tg:
-                    st.success(ket_tg)
-                else:
-                    st.error(ket_tg)
-            if tg2.button("Kirim Status Kolam Saat Ini ke Telegram", use_container_width=True):
-                nh3_str = f"{nh3_terakhir:.4f} mg/L" if nh3_terakhir is not None else "-"
-                w_str = f"{waktu_terakhir:%Y-%m-%d %H:%M} WIB" if waktu_terakhir is not None else "-"
-                p30_str = "-"
-                if not df_terbaru_30.empty:
-                    p30_val = float(df_terbaru_30["prediksi"].iloc[-1])
-                    p30_str = f"{p30_val:.4f} mg/L"
-                ok_tg, ket_tg = config.kirim_telegram(
-                    f"🐟 <b>Laporan Status Kolam Nila ({zona_label})</b>\n"
-                    f"Waktu data: {w_str}\n"
-                    f"• NH3 Aktual: <b>{nh3_str}</b>\n"
-                    f"• Prakiraan +30 mnt: <b>{p30_str}</b>\n"
-                    f"• Status Sistem: {status_sys}",
-                    bot_token=tg_tok,
-                    chat_id=tg_cid,
-                )
-                if ok_tg:
-                    st.success(ket_tg)
-                else:
-                    st.error(ket_tg)
-        else:
-            st.info(
-                "Bot Telegram belum dikonfigurasi. Isi `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID` di `.env` "
-                "(atau bagian `[telegram]` di Secrets Streamlit Cloud) untuk mengaktifkan peringatan otomatis ke Telegram."
-            )
-
     if mode_sumber == "cloud":
         st.info(
             "Anda sedang membuka dasbor versi **Online (Streamlit Cloud)**. Kontrol penulisan berkas "

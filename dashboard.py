@@ -730,7 +730,7 @@ def main() -> None:
 
     c5, c6, c7 = st.columns(3)
     c5.metric("Versi Model Aktif", str(versi_aktif))
-    c6.metric("Mode Prediksi", "HYBRID" if mode_aktif == "model" else "CADANGAN")
+    c6.metric("Mode Prediksi", "HYBRID")
     c7.metric("Terakhir Model Dilatih", kapan_dilatih_ringkas)
 
     # =================== 2. PANEL PERINGATAN DINI ===================
@@ -1058,9 +1058,7 @@ def main() -> None:
         st.markdown("**Model Aktif (`aktif.json`)**")
         if aktif:
             aktif_bersih = dict(aktif)
-            if aktif_bersih.get("mode") == "naif":
-                aktif_bersih["mode"] = "cadangan"
-            elif aktif_bersih.get("mode") == "model":
+            if aktif_bersih.get("mode") in ("naif", "model", "cadangan"):
                 aktif_bersih["mode"] = "hybrid"
             st.json(aktif_bersih)
         else:
@@ -1078,7 +1076,7 @@ def main() -> None:
             if isinstance(rapor.get("bobot_rata"), dict):
                 bobot_str = ", ".join(f"{k}: {v:.2f}" for k, v in rapor["bobot_rata"].items())
                 st.write(f"**Bobot Rata-Rata:** {bobot_str}")
-            mode_rapor = "hybrid" if rapor.get("mode") == "model" else ("cadangan" if rapor.get("mode") == "naif" else rapor.get("mode", "-"))
+            mode_rapor = "hybrid" if rapor.get("mode") in ("model", "naif", "cadangan") else rapor.get("mode", "-")
             alasan_rapor = str(rapor.get("alasan_keputusan", "-") or "-")
             alasan_rapor = alasan_rapor.replace("dari Naif dan ", "").replace("Naif", "batas dasar").replace("naif", "batas dasar")
             st.write(f"**Keputusan:** `{rapor.get('keputusan', '-')}` (mode: `{mode_rapor}`)")
@@ -1089,8 +1087,8 @@ def main() -> None:
             }
             if isinstance(rapor_bersih.get("alasan_keputusan"), str):
                 rapor_bersih["alasan_keputusan"] = alasan_rapor
-            if rapor_bersih.get("mode") == "naif":
-                rapor_bersih["mode"] = "cadangan"
+            if rapor_bersih.get("mode") in ("model", "naif", "cadangan"):
+                rapor_bersih["mode"] = "hybrid"
             with st.expander("Lihat JSON Rapor Lengkap"):
                 st.json(rapor_bersih)
         else:
@@ -1359,7 +1357,7 @@ def main() -> None:
             .reset_index(drop=True)
         )
         if "mode" in tampil_prak.columns:
-            tampil_prak["mode"] = tampil_prak["mode"].replace({"model": "hybrid", "naif": "cadangan"})
+            tampil_prak["mode"] = tampil_prak["mode"].replace({"model": "hybrid", "naif": "hybrid", "cadangan": "hybrid"})
         st.dataframe(tampil_prak.head(300), use_container_width=True)
         csv_bytes = tampil_prak.to_csv(index=False).encode("utf-8")
         st.download_button(

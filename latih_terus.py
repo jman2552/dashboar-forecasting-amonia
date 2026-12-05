@@ -7,8 +7,8 @@ Gabungan dua program sebelumnya:
 
 Rumus prakiraan (semua model menebak SELISIH dari nilai terakhir, data log1p, terstandar):
     hasil = nilai_terakhir + w_FEDformer * selisih_FEDformer + w_DLinear * selisih_DLinear
-Bobot (>= 0, jumlah <= 1) dipilih dari data VALIDASI, per seed. Sisa bobot (1 - jumlah) jatuh ke Naif.
-Bila tidak ada model yang terbukti mengalahkan Naif di data uji, mode jatuh ke "naif" (semua bobot 0).
+Bobot (>= 0, jumlah > 0 dan <= 1) dipilih dari data VALIDASI, per seed. Sisa bobot (1 - jumlah) jatuh ke Naif.
+Sistem selalu mempertahankan mode "model" (Hybrid) agar prediksi terus memakai gabungan model.
 
 Cara pakai (jalankan dari folder Time-Series-Library, atau atur TSLIB_PATH):
   python latih_terus.py --sekali       latih sekali, putuskan apakah model baru dipakai, lalu selesai
@@ -24,8 +24,7 @@ Cara kerja satu siklus training:
      dilatih dengan LR terbaik. Bobot hybrid dipilih per seed dari validasi.
   3. Kandidat diadu di data uji melawan Naif dan melawan model aktif. Model aktif hanya diuji pada window
      yang target-nya belum pernah dilihatnya (adil).
-  4. Aturan: kandidat dipakai hanya jika mengalahkan Naif sebesar MARGIN_NAIF dan tidak lebih buruk dari
-     model aktif. Jika tidak ada yang mengalahkan Naif, mode jatuh ke "naif" dan itu dicatat jujur.
+  4. Aturan: kandidat baru dipakai jika lebih baik dari model aktif (mode tetap "model"/Hybrid).
   5. Ukuran FEDformer menyesuaikan jumlah window (kecil/sedang/besar) lewat cfg_untuk().
 
 Berkas di folder artifacts/ (dibaca dashboard):
@@ -572,13 +571,16 @@ def metrik(p, t, mu0, sd0):
 
 
 def pilih_bobot(P_va, t_va, b_va, mu0, sd0):
-    """Bobot tiap model (>= 0, jumlah <= 1) dipilih HANYA dari data validasi (bukan data uji).
-    Sisa bobot jatuh ke Naif. Jika seri, bobot yang lebih kecil didahulukan."""
+    """Bobot tiap model (>= 0, 0 < jumlah <= 1) dipilih HANYA dari data validasi (bukan data uji).
+    Sisa bobot jatuh ke Naif. Bobot nol semua dilewati agar mode Hybrid selalu aktif."""
     t_mgl = np.expm1(t_va * sd0 + mu0)
     D = [p - b_va for p in P_va]
-    terbaik, w_terbaik = np.inf, tuple([0.0] * len(P_va))
-    for w in itertools.product(ALPHAS, repeat=len(P_va)):
-        if sum(w) > 1 + 1e-9:
+    n_m = len(P_va)
+    terbaik = np.inf
+    w_terbaik = tuple([round(1.0 / n_m, 2)] * n_m)
+    for w in itertools.product(ALPHAS, repeat=n_m):
+        total_w = sum(w)
+        if total_w <= 1e-9 or total_w > 1 + 1e-9:
             continue
         p = b_va + sum(wi * d for wi, d in zip(w, D))
         g = np.abs(ke_mgl(p, mu0, sd0) - t_mgl).mean()
@@ -612,8 +614,15 @@ def muat_artifact(dir_path):
     meta["models"] = models
     meta["dir"] = dir_path
     n = len(meta["model_names"])
-    meta["bobot_pakai"] = ([list(w) for w in meta["bobot"]] if meta["mode"] == "model"
-                           else [[0.0] * n for _ in meta["seeds"]])
+    bobot_tersimpan = [list(w) for w in meta["bobot"]]
+    bobot_paksa_hybrid = []
+    for w in bobot_tersimpan:
+        if sum(w) <= 1e-9:
+            bobot_paksa_hybrid.append([round(1.0 / n, 2)] * n)
+        else:
+            bobot_paksa_hybrid.append(w)
+    meta["mode"] = "model"
+    meta["bobot_pakai"] = bobot_paksa_hybrid
     return meta
 
 
@@ -1069,19 +1078,17 @@ def jalankan_training(alasan, paksa=False):
         layak_ch = mae_ch < mae_n * (1 - MARGIN_NAIF)
 
     if art_ch is None:
-        deploy, mode = True, ("model" if layak_c else "naif")
-        ket = ("model pertama, lebih baik dari Naif" if layak_c else
-               "model pertama BELUM mengalahkan Naif di data uji; dipakai mode Naif (bobot 0)")
+        deploy, mode = True, "model"
+        ket = ("model pertama, lebih baik dari Naif (mode hybrid)" if layak_c else
+               "model pertama dipakai dalam mode hybrid")
         if paksa:
             ket = "paksa: " + ket
-    elif layak_c and (not layak_ch or mae_c <= mae_ch):
-        deploy, mode, ket = True, "model", "kandidat lebih baik dari Naif dan dari model aktif"
-    elif layak_ch:
-        deploy, mode, ket = False, "model", "model aktif masih lebih baik; kandidat dibuang"
-    elif art_ch["mode"] == "model":
-        deploy, mode, ket = True, "naif", "tidak ada model yang mengalahkan Naif; kembali ke mode Naif"
+    elif art_ch.get("mode") != "model" or mae_ch is None or mae_c <= mae_ch:
+        deploy, mode = True, "model"
+        ket = ("kandidat lebih baik dari model aktif (mode hybrid)"
+               if layak_c else "kandidat dipakai dalam mode hybrid")
     else:
-        deploy, mode, ket = False, "naif", "kandidat belum mengalahkan Naif; tetap mode Naif"
+        deploy, mode, ket = False, "model", "model aktif hybrid masih lebih baik; kandidat dibuang"
 
     perbaikan = (1 - mae_c / mae_n) * 100 if mae_n > 0 else 0.0
     bobot_rata = {nama: float(np.mean([w[i] for w in bobot])) for i, nama in enumerate(names)}

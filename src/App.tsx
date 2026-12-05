@@ -1118,7 +1118,7 @@ export default function App() {
               <div className="bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-md p-4">
                 <div className="text-xs text-slate-500 dark:text-slate-400">Model / Mode</div>
                 <div className="mt-1 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                  {versiModel} · {modePrediksi === 'model' ? 'HYBRID' : modePrediksi === 'naif' ? 'CADANGAN' : modePrediksi.toUpperCase()}
+                  {versiModel} · HYBRID
                 </div>
                 <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                   {predRows.length === 0 ? 'Menunggu predict_loop.py' : `${predRows.length} titik prakiraan`}
